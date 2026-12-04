@@ -17,6 +17,8 @@ import { shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
 const SKY_ROWS = 1;
 const FRAME_MS = 33;
 const MAX_PARTICLES = 80;
+// Frames the timer may run with no render before bursts still waiting for one are dropped.
+const MAX_FRAMES_WITHOUT_RENDER = 6;
 const PARTICLES_PER_KEY = 6;
 const GRAVITY = 0.09;
 const GLYPHS = ["*", "+", "•", "·", "x", "o"];
@@ -69,6 +71,9 @@ export class PowerEditor extends CustomEditor {
 	private cursorCol = -1;
 	// Keystrokes whose particles spawn on the next render, once the new cursor position is known.
 	private pendingBursts = 0;
+	// Timer frames since the last render. A timer that keeps running without renders belongs to an editor that is
+	// no longer on screen.
+	private framesWithoutRender = 0;
 	// One image id for the whole effect: every frame re-sends the image under this id.
 	private imageId = allocateImageId();
 	private imageShown = false;
@@ -88,6 +93,9 @@ export class PowerEditor extends CustomEditor {
 	}
 
 	private burst(): void {
+		// An editor that was replaced (for example by /powermode off while pi is busy) must not start an animation
+		// nobody renders.
+		if (!this.focused) return;
 		live.add(this);
 		this.pendingBursts = Math.min(this.pendingBursts + 1, 3);
 		if (this.isShakeOn()) {
@@ -146,6 +154,7 @@ export class PowerEditor extends CustomEditor {
 	}
 
 	private tick(): void {
+		if (++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) this.pendingBursts = 0;
 		for (const p of this.particles) {
 			p.x += p.vx;
 			p.y += p.vy;
@@ -273,6 +282,7 @@ export class PowerEditor extends CustomEditor {
 	}
 
 	render(width: number): string[] {
+		this.framesWithoutRender = 0;
 		const frame = [...Array.from({ length: SKY_ROWS }, () => ""), ...this.renderEditor(width)];
 
 		this.cursorRow = -1;
