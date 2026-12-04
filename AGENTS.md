@@ -8,7 +8,7 @@ pi extension that replaces pi's input editor with `PowerEditor`, which spawns pa
 - `editor.ts`: `PowerEditor extends CustomEditor`. `handleInput` bursts when the text changes; `render` prepends the blank sky rows (one, or the character's height) and finds the cursor from `CURSOR_MARKER`. The glyph path draws particles into the frame (`drawGlyphs`). On the kitty path only the character PNG (`drawCharacter`) goes into frame line 0; `drawDirectDots` writes the particle PNG (`drawDots`) directly to the terminal. `useKitty()` picks the path (`PI_POWERMODE_RENDER`, `TMUX`, `getCapabilities().images`).
 - `character-controller.ts`: shared state between the event handlers and the editor: the current character, the `CharacterMachine`, and one timer that requests a render only when the pose changes (nothing runs while the character is hidden).
 - `character.ts`: loads the dot maps (`characters/*.ts`) and builds custom characters; `motion.ts`: states, frame delays, the `CharacterMachine` (collapse > jump > dance > idle); `layout.ts`: blank-line count from the cell height and the sprite position; `sprite.ts`: nearest/box resize, squash, paste; `custom-image.ts`: GIF/APNG/WebP decoding with the limits; `vendor-types.d.ts`: minimal types for the three decoders.
-- `characters/`: dot-map sources (see Dot maps below).
+- `characters/`: generated dot-map modules and the hand-drawn `sources/kidori.txt` for Kidori's 24 px frames (see Dot maps below).
 - `kitty.ts`: PNG encoder and the kitty "transmit and display" sequence (`z=-1`, one stable image id re-sent every frame).
 - `shake.ts`: pure layout of the shake: inner width, left margin, border-row offsets, the 4-frame pattern.
 - `config.ts`: `power-mode.json` in pi's agent directory (`getAgentDir()`, resolved in `index.ts`; `enabled` default true, `shake` default false); `PI_POWERMODE_CONFIG` overrides the path.
@@ -32,7 +32,7 @@ pi extension that replaces pi's input editor with `PowerEditor`, which spawns pa
 
 ## Dot maps
 
-`characters/*.ts` are generated from `characters/scripts/build_characters.py` (and `dotlib.py`); edit the generator, then run `sh characters/scripts/rebuild.sh` from the repository root. It regenerates the maps, runs `check_dotmaps.py` and `validate.mjs`, and only then writes previews to `characters/preview/` (git-ignored, not in the npm package, including `all-characters.mp4` and `motion-check.png`). `characters/README.md` (Korean) documents the format, states and checks. The extension reads only the 24 px `states`; the `small` 16 px maps are unused.
+`characters/scripts/build_characters.py` reads Kidori's hand-drawn 24 px frames from `characters/sources/kidori.txt`. It still draws Kidori's 16 px maps and all maps for the other characters with `dotlib.py`. Edit the text source or generator as appropriate, not the generated `characters/*.ts`, then run `sh characters/scripts/rebuild.sh` from the repository root. It regenerates the maps, runs `check_dotmaps.py` and `validate.mjs`, and only then writes previews to `characters/preview/` (git-ignored, not in the npm package, including `all-characters.mp4` and `motion-check.png`). `characters/README.md` (Korean) documents the format, states and checks. The extension reads only the 24 px `states`; the `small` 16 px maps are unused.
 
 Tools needed for the full rebuild: `python3`, Pillow (`pip install Pillow`, in a venv if you do not want to touch the system Python), Node 22 or newer, and `ffmpeg` for the MP4 and the motion-check strip. Generating and checking the maps needs only `python3` and Node.
 
