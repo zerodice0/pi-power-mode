@@ -1,6 +1,6 @@
 {
   "name": "pi-power-mode",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Power Mode for pi's input box: particles fly from the cursor while you type, a dot-art character dances above the box, and the editor border can shake sideways.",
   "type": "module",
   "license": "MIT",

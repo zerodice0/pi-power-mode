@@ -1,8 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.1] - 2026-12-05
 
-- Kitty particle dots now draw directly in the terminal, reducing terminal output while typing, especially in fullscreen pi. Dots can vanish for one frame when pi repaints images.
+- Kitty particle dots now draw directly in the terminal instead of inside pi's frame, so a particle frame no longer makes fullscreen pi repaint every row and re-send the character. Typing 15 characters a second for 5 seconds in a 120x40 fullscreen pi now writes about 900 KiB instead of 2 MiB and clears 3,881 rows instead of 9,840.
+- Dots are uploaded at most about once per 33 ms particle frame, also while the agent streams output and pi renders often.
+- Dots can vanish for one frame when pi repaints images, and are not drawn while an overlay or a fullscreen text selection is shown or the sky rows are cropped.
 
 ## [0.2.0] - 2026-12-04
 
