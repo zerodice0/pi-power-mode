@@ -1,11 +1,15 @@
 # pi-power-mode
 
 Power Mode for [pi](https://pi.dev)'s input box: typing or deleting makes particles fly from the cursor,
-like VS Code's Power Mode. The effect stays inside the editor and the row above it.
+like VS Code's Power Mode, and a small dot-art character dances above the box. The effects stay inside the
+editor and the lines above it.
 
 - With kitty graphics (kitty, Ghostty, WezTerm, ...) the particles are pixel dots in one small transparent PNG,
   drawn under the text (z-index -1), so typed characters always stay on top.
 - Everywhere else, and always inside tmux, the particles are characters (`* + • · x o`).
+- With kitty graphics a dot-art character (four to choose from, or your own GIF, APNG or WebP) stands on the
+  box's top border, above the last typed character. It dances while you type or the agent works, jumps when a
+  response is finished and collapses when a turn fails. Where images are not available the character is hidden.
 - Optional shake: the editor's top and bottom border slide sideways while you type. Off by default.
 
 ## Install
@@ -22,16 +26,53 @@ Or try it for one run: `pi -e git:github.com/zerodice0/pi-power-mode`. TUI mode 
 | --- | --- |
 | `/powermode` | Toggle Power Mode. |
 | `/powermode on` / `off` | Turn the effect on or off (replaces pi's editor with the Power Mode editor, or restores it). |
-| `/powermode status` | Show the current state: `Power Mode: on, shake: off`. |
+| `/powermode status` | Show the current state: `Power Mode: on, shake: off, character: kidori`. |
 | `/powermode shake on` / `off` | Turn the border shake on or off. `/powermode shake` alone toggles it. |
+| `/powermode character <name>` | Choose `kidori` (default), `bun`, `boxbot` or `jelly`. |
+| `/powermode character <file>` | Use your own image: GIF, APNG, animated WebP or a still PNG/WebP. Relative paths start at pi's working directory, `~` works. |
+| `/powermode character default` / `off` | Back to kidori / hide only the character (particles stay). |
 
 State is saved in `power-mode.json` in pi's agent directory (`~/.pi/agent` by default):
 
 ```json
-{ "enabled": true, "shake": false }
+{ "enabled": true, "shake": false, "character": "kidori" }
 ```
 
-A missing file or field means `enabled: true`, `shake: false`.
+`character` is a built-in name, `off`, or the absolute path of an image file. A missing file or field means
+`enabled: true`, `shake: false`, `character: "kidori"`.
+
+## Characters
+
+The four built-in characters are 24 px dot maps drawn at 2x (48 px) and are the repository author's own originals:
+`kidori` is the author's character (a brown kiwi bird); `bun`, `boxbot` and `jelly` were made for this package.
+They are covered by the package's MIT license.
+
+| State | When | Frames |
+| --- | --- | --- |
+| idle | otherwise | 2 frames, 500 ms each |
+| dance | typing (until 600 ms after the last key), and from `agent_start` to `agent_settled` | 4 frames, 250 ms each |
+| jump | `agent_settled` of a run that was not aborted and had no error | 110/90/110/120 ms, once |
+| collapse | `turn_end` with `outcome: "error"` | 160 ms, 220 ms, then the last frame; held 2 s |
+
+`turn_end` also fires for every tool-calling turn, so the jump waits for `agent_settled`, which is pi's final
+end-of-run event. An aborted run (Escape) goes straight to idle.
+
+The character takes the blank line above the editor and extends it to the character's height (3 lines for a
+9x18 px cell; fewer for taller cells, the sprite is scaled up on HiDPI cells). It stands on the editor's top
+border line, centred over the cursor column, and is kept inside the screen. With the character off, hidden or on
+the character path the blank area stays one line.
+
+### Your own image
+
+`/powermode character ~/pictures/dance.gif`
+
+- Formats: GIF, APNG, animated WebP, still PNG or WebP (detected from the file's bytes). Decoded in pure JavaScript.
+- Limits: 20 MB file, 120 frames, 4 million pixels per frame, 40 million pixels in total. Frame delays of
+  10 ms or less become 100 ms, and nothing plays faster than 40 ms.
+- The image is fitted into a 20 px (40 px on screen) square. Idle shows the first frame, dancing plays the
+  animation (a still image bobs), a jump lifts the whole image and lowers it again, collapse flattens it.
+- If the file cannot be read or is over a limit, a warning appears and the default character is used instead.
+- Only use images you have the rights to. The package does not check where your image comes from.
 
 ## Shake
 
@@ -46,7 +87,8 @@ blank row above the editor and the shake margin.
 ## Limitations
 
 - Power Mode replaces pi's input editor. It cannot be combined with another extension that replaces the editor (a vim mode, for example): whichever calls `setEditorComponent` last wins.
-- Not verified: the kitty pixel path in fullscreen (alt-screen) pi. There pi's renderer re-places every image on screen whenever an image row changes, which may flicker or cost frames at 30 fps. If it does, set `PI_POWERMODE_RENDER=char`. The pictures of the kitty path were also never seen outside a kitty-capable terminal.
+- Not verified on screen: the kitty pixel path, especially in fullscreen (alt-screen) pi, which is pi's default mode. There pi deletes all image placements and redraws the images whenever an image row changes. The emitted sequences were checked in a headless terminal, but flicker, frame rate and the exact pixel position of the character and the dots were never seen in a kitty-capable terminal. If it flickers, set `PI_POWERMODE_RENDER=char`.
+- While particles fly, the character's PNG is re-sent with every frame, like the particle PNG. Both are small.
 
 ## Environment
 
@@ -59,9 +101,12 @@ blank row above the editor and the shake margin.
 
 ```bash
 npm run check   # tsc against the installed pi's own packages
-npm test        # config and shake layout tests
+npm test        # config, shake, dot maps, image decoding, motion and layout tests
 pi --no-session -ne -e /path/to/pi-power-mode
 ```
+
+The dot maps in `characters/` are generated; see `characters/README.md` (Korean) for how to rebuild them and
+`AGENTS.md` for the maintenance notes.
 
 `-ne` skips other extensions, so an older Power Mode installed elsewhere does not clash with this one.
 

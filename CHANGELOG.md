@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0] - 2026-12-04
+
+- A dancing dot-art character stands on the editor's top border on the kitty path. Four built-in characters: `kidori` (default), `bun`, `boxbot`, `jelly`. The 24 px dot maps are drawn at 2x as a transparent PNG with an image id of their own.
+- Poses: typing and the agent working dance, a finished run jumps once, an error collapses for 2 seconds, otherwise idle.
+- `/powermode character <name|file|default|off>`; the choice is saved as `character` in `power-mode.json` and shown by `/powermode status`.
+- Custom characters from a GIF, APNG, animated WebP or still PNG/WebP, decoded with pure-JS libraries (omggif, upng-js, node-webpmux). Limits: 20 MB, 120 frames, 4M pixels per frame, 40M in total. A file that cannot be read falls back to kidori with a warning.
+- The blank line above the editor grows to the character's height (3 lines for a 9x18 px cell) while the character is drawn; on the character path (tmux, no image support, `PI_POWERMODE_RENDER=char`) the character is hidden and the line stays one line.
+- Mouse clicks are mapped through the actual number of blank lines above the editor.
+- `characters/` holds the dot-map sources and the scripts that regenerate, check and preview them; previews are not committed or published.
+- Tests moved to `test/` and cover dot maps, image decoding and limits, state timing, line count and alignment.
+
 ## [0.1.0] - 2026-12-04
 
 First release as its own package, moved out of a single-file extension prototype.

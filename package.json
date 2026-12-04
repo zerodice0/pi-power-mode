@@ -26,7 +26,7 @@
     "*.ts",
     "!*.test.ts",
     "characters/*.ts",
-    "README.md",
+    "/README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
