@@ -8,7 +8,7 @@ pi extension that replaces pi's input editor with `PowerEditor`, which spawns pa
 - `editor.ts`: `PowerEditor extends CustomEditor`. `handleInput` bursts when the text changes; `render` prepends one blank sky row, finds the cursor from `CURSOR_MARKER`, and draws either characters (`drawGlyphs`) or one transparent PNG of dots (`drawDots`, kitty path) into the frame. `useKitty()` picks the path (`PI_POWERMODE_RENDER`, `TMUX`, `getCapabilities().images`).
 - `kitty.ts`: PNG encoder and the kitty "transmit and display" sequence (`z=-1`, one stable image id re-sent every frame).
 - `shake.ts`: pure layout of the shake: inner width, left margin, border-row offsets, the 4-frame pattern.
-- `config.ts`: `~/.pi/agent/power-mode.json` (`enabled` default true, `shake` default false); `PI_POWERMODE_CONFIG` overrides the path.
+- `config.ts`: `power-mode.json` in pi's agent directory (`getAgentDir()`, resolved in `index.ts`; `enabled` default true, `shake` default false); `PI_POWERMODE_CONFIG` overrides the path.
 - `power-mode.test.ts`: tests for `config.ts` and `shake.ts` (these two must not import pi packages so `node --test` runs without pi).
 
 ## Rules
@@ -24,5 +24,6 @@ pi extension that replaces pi's input editor with `PowerEditor`, which spawns pa
 
 ## Known gaps
 
-- Mouse clicks in the editor may be offset by the 2-column shake margin (and the sky row) in fullscreen mode.
+- Fullscreen (alt-screen) pi with the kitty path is unverified: the renderer there re-places all images when an image row changes, so the 30 fps animation may flicker or be slow. Check it on a screen before relying on it; the fallback is `PI_POWERMODE_RENDER=char`.
+- It replaces the editor, so it cannot coexist with another extension that does.
 - The kitty path is verified only by its emitted sequences, not by pixels, outside a kitty-capable terminal.

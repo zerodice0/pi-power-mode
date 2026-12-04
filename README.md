@@ -25,7 +25,7 @@ Or try it for one run: `pi -e git:github.com/zerodice0/pi-power-mode`. TUI mode 
 | `/powermode status` | Show the current state: `Power Mode: on, shake: off`. |
 | `/powermode shake on` / `off` | Turn the border shake on or off. `/powermode shake` alone toggles it. |
 
-State is saved in `~/.pi/agent/power-mode.json`:
+State is saved in `power-mode.json` in pi's agent directory (`~/.pi/agent` by default):
 
 ```json
 { "enabled": true, "shake": false }
@@ -40,15 +40,20 @@ bottom border rows, by up to 2 columns left or right over 4 frames; the rows wit
 With shake off the editor uses the full width, as without this extension.
 
 Particles and dots are placed from the cursor's position in the final frame, so they follow the text rows and
-are not thrown off by the border offset. Mouse clicks inside the editor (fullscreen pi) may be off by the 2-column
-margin while shake is on.
+are not thrown off by the border offset. Mouse clicks inside the editor (fullscreen pi) are mapped back through the
+blank row above the editor and the shake margin.
+
+## Limitations
+
+- Power Mode replaces pi's input editor. It cannot be combined with another extension that replaces the editor (a vim mode, for example): whichever calls `setEditorComponent` last wins.
+- Not verified: the kitty pixel path in fullscreen (alt-screen) pi. There pi's renderer re-places every image on screen whenever an image row changes, which may flicker or cost frames at 30 fps. If it does, set `PI_POWERMODE_RENDER=char`. The pictures of the kitty path were also never seen outside a kitty-capable terminal.
 
 ## Environment
 
 | Variable | Effect |
 | --- | --- |
 | `PI_POWERMODE_RENDER=char\|kitty` | Force the character path or the kitty path. Without it, kitty is used when pi reports kitty image support and pi is not inside tmux. |
-| `PI_POWERMODE_CONFIG` | Path of the config file instead of `~/.pi/agent/power-mode.json`. |
+| `PI_POWERMODE_CONFIG` | Path of the config file instead of `power-mode.json` in pi's agent directory. |
 
 ## Development
 
