@@ -12,7 +12,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { CharacterController } from "./character-controller.ts";
-import { KITTY_Z, encodePng, kittyImageSequence } from "./kitty.ts";
+import { encodePng, kittyImageSequence } from "./kitty.ts";
 import { type CharacterLayout, characterLayout, placeSprite } from "./layout.ts";
 import { SHAKE_MARGIN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
 import { paste } from "./sprite.ts";
@@ -36,6 +36,23 @@ const DOT_MAX_PX = 6;
 const DOT_SPAWN_LIFT = 0.45;
 
 type Particle = { x: number; y: number; vx: number; vy: number; life: number; maxLife: number; glyph: string; size: number; rgb: [number, number, number] };
+type DirectFrame = { lines: string[]; width: number; height: number };
+type LayoutBox = {
+	component: { children?: readonly unknown[] };
+	rect: { x: number; y: number; width: number };
+	clip: { y: number; height: number };
+	lineOffset?: number;
+	children: LayoutBox[];
+};
+
+function editorBox(box: LayoutBox, editor: PowerEditor): LayoutBox | undefined {
+	if (box.component === editor || box.component.children?.[0] === editor) return box;
+	for (const child of box.children) {
+		const found = editorBox(child, editor);
+		if (found) return found;
+	}
+	return undefined;
+}
 
 function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
 	const f = (n: number) => {
@@ -75,6 +92,7 @@ export const live = new Set<PowerEditor>();
 export class PowerEditor extends CustomEditor {
 	private particles: Particle[] = [];
 	private timer?: ReturnType<typeof setInterval>;
+	private directFrame?: DirectFrame;
 	// Cursor cell in the last rendered frame, in frame coordinates (row 0 is the first sky row).
 	private cursorRow = -1;
 	private cursorCol = -1;
@@ -82,8 +100,7 @@ export class PowerEditor extends CustomEditor {
 	private cursorWidth = 1;
 	// Keystrokes whose particles spawn on the next render, once the new cursor position is known.
 	private pendingBursts = 0;
-	// Timer frames since the last render. A timer that keeps running without renders belongs to an editor that is
-	// no longer on screen.
+	// On the glyph path, no renders means the editor is no longer on screen.
 	private framesWithoutRender = 0;
 	// One image id for the whole effect: every frame re-sends the image under this id.
 	private imageId = allocateImageId();
@@ -159,6 +176,7 @@ export class PowerEditor extends CustomEditor {
 	stop(): void {
 		if (this.timer) clearInterval(this.timer);
 		this.timer = undefined;
+		this.directFrame = undefined;
 		this.particles = [];
 		this.pendingBursts = 0;
 		this.shakeQueue = [];
@@ -167,7 +185,7 @@ export class PowerEditor extends CustomEditor {
 		this.clearImage();
 	}
 
-	// Remove the dots from the screen right away. The renderer also deletes the image once its line changes.
+	// Delete both placements immediately rather than waiting for pi to remove the character's line.
 	private clearImage(): void {
 		if (!this.imageShown && !this.characterShown) return;
 		const sequence = (this.imageShown ? deleteKittyImage(this.imageId) : "") + (this.characterShown ? deleteKittyImage(this.characterImageId) : "");
@@ -191,12 +209,14 @@ export class PowerEditor extends CustomEditor {
 	}
 
 	private tick(): void {
-		if (++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) {
+		const kitty = useKitty();
+		if (kitty && !this.focused) {
+			this.particles = [];
 			this.pendingBursts = 0;
-			// While the character shares the line, pi does not track the dots image, so the renderer cannot delete it
-			// when something else (a selector) replaces the editor. Delete it here.
-			this.deleteDots();
+			this.shakeQueue = [];
+			this.directFrame = undefined;
 		}
+		if (!kitty && ++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) this.pendingBursts = 0;
 		for (const p of this.particles) {
 			p.x += p.vx;
 			p.y += p.vy;
@@ -204,12 +224,75 @@ export class PowerEditor extends CustomEditor {
 			p.life--;
 		}
 		this.particles = this.particles.filter((p) => p.life > 0);
+		const previousShakeOffset = this.shakeOffset;
 		this.shakeOffset = this.shakeQueue.shift() ?? 0;
 		if (this.particles.length === 0 && this.pendingBursts === 0 && this.shakeQueue.length === 0) {
 			if (this.timer) clearInterval(this.timer);
 			this.timer = undefined;
 		}
-		this.tui.requestRender();
+		// A selector can replace the editor completely, so don't rely on another render for cleanup.
+		if (kitty && this.particles.length === 0) this.deleteDots();
+		if (!kitty || (this.shakeOffset !== previousShakeOffset && this.isShakeOn())) this.tui.requestRender();
+		else if (this.particles.length > 0) this.drawDirectDots();
+	}
+
+	// The last pi frame must contain the cursor and its sky row at their original separation.
+	// Fullscreen can scroll/clip the layout without invoking this editor's render again.
+	private directVisibleRows({ lines, width, height }: DirectFrame): number {
+		const tui = this.tui as typeof this.tui & {
+			stopped?: boolean;
+			altScreenActive?: boolean;
+			currentLayout?: { root?: LayoutBox; lines: string[] };
+			flashes?: { entries?: readonly unknown[] };
+			getFocusedComponent?: () => unknown;
+			getSelectionBounds?: () => unknown;
+			hardwareCursorRow?: number;
+			previousViewportTop?: number;
+			previousLines?: string[];
+		};
+		if (!this.focused || this.cursorRow < 0 || this.cursorCol >= width || tui.stopped || tui.hasOverlay()
+			|| tui.getFocusedComponent?.() !== this || tui.terminal.columns !== width || tui.terminal.rows !== height) return 0;
+		if (tui.mode === "fullscreen") {
+			// Selection, flashes and overlays are composited after layout and may remove the cursor marker.
+			const layout = tui.currentLayout;
+			if (!tui.altScreenActive || !layout?.root || tui.getSelectionBounds?.()) return 0;
+			const box = editorBox(layout.root, this);
+			if (!box || box.rect.x !== 0 || box.rect.width !== width || box.lineOffset) return 0;
+			const viewportTop = Math.max(0, layout.lines.length - height);
+			const top = Math.max(box.clip.y, viewportTop + (tui.flashes?.entries?.length ?? 0));
+			const bottom = Math.min(box.clip.y + box.clip.height, layout.lines.length);
+			const origin = box.rect.y;
+			const cursor = origin + this.cursorRow;
+			if (origin < top || cursor >= bottom || layout.lines[cursor] !== lines[this.cursorRow]) return 0;
+			for (let row = layout.lines.length - 1; row > cursor; row--) {
+				if (layout.lines[row]!.includes(CURSOR_MARKER)) return 0;
+			}
+			return Math.min(lines.length, bottom - origin);
+		}
+		if (tui.mode === "regular" && tui.hardwareCursorRow !== undefined && tui.previousViewportTop !== undefined && tui.previousLines) {
+			const origin = tui.hardwareCursorRow - this.cursorRow;
+			const cursorLine = tui.previousLines[tui.hardwareCursorRow];
+			if (origin < tui.previousViewportTop || cursorLine === undefined
+				|| stripTerminalSequences(cursorLine) !== stripTerminalSequences(lines[this.cursorRow]!)) return 0;
+			return Math.min(lines.length, tui.previousViewportTop + height - origin, tui.previousLines.length - origin);
+		}
+		return 0;
+	}
+
+	private drawDirectDots(): void {
+		const frame = this.directFrame;
+		const rows = frame && this.particles.length > 0 ? this.directVisibleRows(frame) : 0;
+		const dots = frame && rows > 0 ? this.drawDots(frame.width, rows) : undefined;
+		if (!dots) {
+			this.deleteDots();
+			return;
+		}
+		// Both pi renderers position the hardware cursor at the marker even when it is hidden.
+		// The editor is full width, so its first column is terminal column 1.
+		const move = this.cursorRow > 0 ? `\x1b[${this.cursorRow}A` : "";
+		const remove = this.imageShown ? deleteKittyImage(this.imageId) : "";
+		this.writeTerminal(`\x1b[?2026h\x1b7${move}\x1b[${dots.col + 1}G${remove}${dots.sequence}\x1b8\x1b[?2026l`);
+		this.imageShown = true;
 	}
 
 	private isCursorCell(row: number, col: number): boolean {
@@ -231,8 +314,8 @@ export class PowerEditor extends CustomEditor {
 
 	// Draws particles as pixel dots in one transparent PNG that hangs from the sky row and covers
 	// only the bounding box of the dots, so the PNG stays small. The cursor cell is never painted.
-	// With z < 0 the terminal draws typed text over the dots; otherwise text cells are masked too.
-	private drawDots(frame: string[], width: number): { col: number; sequence: string } | undefined {
+	// The negative z-index keeps typed text above the dots.
+	private drawDots(width: number, height: number): { col: number; sequence: string } | undefined {
 		const dims = getCellDimensions();
 		const cw = Math.max(1, Math.round(dims.widthPx));
 		const ch = Math.max(1, Math.round(dims.heightPx));
@@ -241,18 +324,6 @@ export class PowerEditor extends CustomEditor {
 		const margin = DOT_MAX_PX * unit;
 		type Dot = { cx: number; cy: number; size: number; rgb: [number, number, number]; a: number };
 		const dots: Dot[] = [];
-		const blocked = new Map<number, boolean>();
-		const isBlocked = (row: number, col: number): boolean => {
-			if (this.isCursorCell(row, col)) return true;
-			if (KITTY_Z < 0) return false;
-			const key = row * 100000 + col;
-			let v = blocked.get(key);
-			if (v === undefined) {
-				v = !isFreeCell(frame[row]!, col);
-				blocked.set(key, v);
-			}
-			return v;
-		};
 		let minCol = Infinity;
 		let maxCol = -Infinity;
 		let maxRow = -Infinity;
@@ -261,7 +332,7 @@ export class PowerEditor extends CustomEditor {
 			const cy = (p.y + 0.5 - DOT_SPAWN_LIFT) * ch;
 			const col = Math.floor(cx / cw);
 			const row = Math.floor(cy / ch);
-			if (row < 0 || row >= frame.length || col < 0 || col >= width) continue;
+			if (row < 0 || row >= height || col < 0 || col >= width) continue;
 			const [r, g, b] = p.rgb;
 			dots.push({ cx, cy, size: Math.max(2, Math.round(p.size * unit)), rgb: [r, g, b], a: Math.round(255 * (0.35 + 0.65 * (p.life / p.maxLife))) });
 			minCol = Math.min(minCol, Math.floor((cx - margin) / cw));
@@ -271,14 +342,7 @@ export class PowerEditor extends CustomEditor {
 		if (dots.length === 0) return undefined;
 		const col0 = Math.max(0, minCol);
 		const cols = Math.min(width - 1, maxCol) - col0 + 1;
-		// The image must not cover blank lines: the renderer would treat them as reserved image rows.
-		let rows = Math.min(frame.length - 1, maxRow) + 1;
-		for (let r = Math.max(1, this.skyRows); r < rows; r++) {
-			if (visibleWidth(frame[r]!) === 0) {
-				rows = r;
-				break;
-			}
-		}
+		const rows = Math.min(height - 1, maxRow) + 1;
 		if (cols < 1 || rows < 1) return undefined;
 		const w = cols * cw;
 		const h = rows * ch;
@@ -290,7 +354,7 @@ export class PowerEditor extends CustomEditor {
 				for (let x = x0; x < x0 + d.size; x++) {
 					const ix = x - col0 * cw;
 					if (ix < 0 || ix >= w || y < 0 || y >= h) continue;
-					if (isBlocked(Math.floor(y / ch), Math.floor(x / cw))) continue;
+					if (this.isCursorCell(Math.floor(y / ch), Math.floor(x / cw))) continue;
 					// Round the corners of the larger dots.
 					if (d.size >= 3 && (x === x0 || x === x0 + d.size - 1) && (y === y0 || y === y0 + d.size - 1)) continue;
 					const o = (y * w + ix) * 4;
@@ -334,20 +398,6 @@ export class PowerEditor extends CustomEditor {
 			this.characterImages.set(key, sequence);
 		}
 		return { col: placed.col, sequence };
-	}
-
-	// Both images hang from the first blank line. pi tracks only the first image of a line, so the character comes
-	// first (its rows decide the reserved lines) and the second image deletes itself before it is sent again.
-	private placeImages(frame: string[], character: { col: number; sequence: string } | undefined, dots: { col: number; sequence: string } | undefined): void {
-		const column = (col: number) => `\x1b[${col + 1}G`;
-		let line = "";
-		if (character) line += column(character.col) + character.sequence;
-		if (dots) line += character ? deleteKittyImage(this.imageId) + column(dots.col) + dots.sequence : " ".repeat(dots.col) + dots.sequence;
-		else if (this.imageShown && character) line += deleteKittyImage(this.imageId);
-		if (!character && this.characterShown) line += deleteKittyImage(this.characterImageId);
-		this.imageShown = dots !== undefined;
-		this.characterShown = character !== undefined;
-		if (line) frame[0] = line;
 	}
 
 	// The editor's own rows. With shake on it is drawn narrower and only the top and bottom border rows get the
@@ -397,10 +447,27 @@ export class PowerEditor extends CustomEditor {
 		if (this.cursorRow >= 0) this.spawn();
 		else this.pendingBursts = 0;
 
-		let dots: { col: number; sequence: string } | undefined;
-		if (kitty) dots = this.drawDots(frame, width);
-		else this.drawGlyphs(frame, width);
-		this.placeImages(frame, layout ? this.drawCharacter(layout, width) : undefined, dots);
+		if (!kitty) this.drawGlyphs(frame, width);
+		// Frame line 0 carries only the character image; dots do not participate in pi's image redraws.
+		const character = layout ? this.drawCharacter(layout, width) : undefined;
+		if (character) frame[0] = `\x1b[${character.col + 1}G${character.sequence}`;
+		else if (this.characterShown) frame[0] = deleteKittyImage(this.characterImageId);
+		this.characterShown = character !== undefined;
+
+		if (kitty) {
+			const current: DirectFrame = { lines: frame, width, height: this.tui.terminal.rows };
+			this.directFrame = current;
+			if (this.particles.length > 0 || this.imageShown) {
+				// pi writes the frame and positions the cursor synchronously. Its write may delete all
+				// kitty placements, so put the dots back afterwards, even without a particle tick.
+				process.nextTick(() => {
+					if (this.directFrame === current) this.drawDirectDots();
+				});
+			}
+		} else {
+			this.directFrame = undefined;
+			this.deleteDots();
+		}
 		return frame;
 	}
 }

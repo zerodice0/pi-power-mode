@@ -4,8 +4,9 @@ Power Mode for [pi](https://pi.dev)'s input box: typing or deleting makes partic
 like VS Code's Power Mode, and a small dot-art character dances above the box. The effects stay inside the
 editor and the lines above it.
 
-- With kitty graphics (kitty, Ghostty, WezTerm, ...) the particles are pixel dots in one small transparent PNG,
-  drawn under the text (z-index -1), so typed characters always stay on top.
+- With kitty graphics (kitty, Ghostty, WezTerm, ...) the particles are pixel dots in one small transparent PNG.
+  They are sent directly to the terminal under the text (z-index -1), so typed characters stay on top and pi
+  does not have to repaint for every particle tick.
 - Everywhere else, and always inside tmux, the particles are characters (`* + • · x o`).
 - With kitty graphics a dot-art character (four to choose from, or your own GIF, APNG or WebP) stands on the
   box's top border, above the last typed character. It dances while you type or the agent works, jumps when a
@@ -87,9 +88,8 @@ blank row above the editor and the shake margin.
 ## Limitations
 
 - Power Mode replaces pi's input editor. It cannot be combined with another extension that replaces the editor (a vim mode, for example): whichever calls `setEditorComponent` last wins.
-- Not verified on screen: the kitty pixel path, especially in fullscreen (alt-screen) pi, which is pi's default mode. There pi deletes all image placements and redraws the images whenever an image row changes. The emitted sequences were checked in a headless terminal, but flicker, frame rate and the exact pixel position of the character and the dots were never seen in a kitty-capable terminal. If it flickers, set `PI_POWERMODE_RENDER=char`.
-- In fullscreen pi (its default mode) the idle character is one fixed frame, so an idle screen is not repainted. Dancing, jumping, collapsing and flying particles still repaint it with every animation frame.
-- While particles fly, the character's PNG is re-sent with every frame, like the particle PNG. Both are small.
+- The kitty pixel path has been checked in a headless terminal, not on screen. Dots can vanish for one frame when pi repaints images, especially in fullscreen (the default). If it flickers, set `PI_POWERMODE_RENDER=char`.
+- In fullscreen pi the idle character is one fixed frame, so an idle screen is not repainted. Dancing, jumping and collapsing still repaint it; dots animate separately.
 
 ## Environment
 

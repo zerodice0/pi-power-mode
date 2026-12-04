@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Kitty particle dots now draw directly in the terminal, reducing terminal output while typing, especially in fullscreen pi. Dots can vanish for one frame when pi repaints images.
+
 ## [0.2.0] - 2026-12-04
 
 - A dancing dot-art character stands on the editor's top border on the kitty path. Four built-in characters: `kidori` (default), `bun`, `boxbot`, `jelly`. The 24 px dot maps are drawn at 2x as a transparent PNG with an image id of their own.
