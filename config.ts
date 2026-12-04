@@ -1,5 +1,4 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export type PowerModeConfig = {
@@ -9,9 +8,9 @@ export type PowerModeConfig = {
 	shake: boolean;
 };
 
-/** `PI_POWERMODE_CONFIG` overrides the path (used by tests and trial runs). */
-export function configPath(): string {
-	return process.env.PI_POWERMODE_CONFIG || join(homedir(), ".pi", "agent", "power-mode.json");
+/** `power-mode.json` in pi's agent directory; `PI_POWERMODE_CONFIG` overrides the path (tests and trial runs). */
+export function configPath(agentDir: string): string {
+	return process.env.PI_POWERMODE_CONFIG || join(agentDir, "power-mode.json");
 }
 
 /** Missing or malformed fields fall back to the defaults: enabled unless `false`, shake only when `true`. */
@@ -20,7 +19,7 @@ export function parseConfig(raw: unknown): PowerModeConfig {
 	return { enabled: obj.enabled !== false, shake: obj.shake === true };
 }
 
-export function loadConfig(path = configPath()): PowerModeConfig {
+export function loadConfig(path: string): PowerModeConfig {
 	try {
 		return parseConfig(JSON.parse(readFileSync(path, "utf8")));
 	} catch {
@@ -28,7 +27,7 @@ export function loadConfig(path = configPath()): PowerModeConfig {
 	}
 }
 
-export function saveConfig(config: PowerModeConfig, path = configPath()): void {
+export function saveConfig(config: PowerModeConfig, path: string): void {
 	try {
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, `${JSON.stringify({ enabled: config.enabled, shake: config.shake }, null, 2)}\n`);

@@ -3,18 +3,19 @@
  * Effects stay inside the editor and the row above it. With kitty graphics the particles are pixel dots
  * (transparent PNG under the text), otherwise characters.
  *
- * /powermode on|off|status        toggle the effect (saved in ~/.pi/agent/power-mode.json)
+ * /powermode on|off|status        toggle the effect (saved in power-mode.json in pi's agent directory)
  * /powermode shake on|off         shake the editor's top and bottom border sideways while typing (default off)
  * PI_POWERMODE_RENDER=char|kitty  force the render path
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { loadConfig, saveConfig } from "./config.ts";
+import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { configPath, loadConfig, saveConfig } from "./config.ts";
 import { PowerEditor, live } from "./editor.ts";
 
 const USAGE = "Usage: /powermode [on|off|status] | /powermode shake [on|off]";
 
 export default function (pi: ExtensionAPI) {
-	const config = loadConfig();
+	const path = configPath(getAgentDir());
+	const config = loadConfig(path);
 	const describe = () => `Power Mode: ${config.enabled ? "on" : "off"}, shake: ${config.shake ? "on" : "off"}`;
 
 	const apply = (ctx: { ui: { setEditorComponent: (f: any) => void } }) => {
@@ -54,7 +55,7 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				config.shake = value === undefined ? !config.shake : value === "on";
-				saveConfig(config);
+				saveConfig(config, path);
 				ctx.ui.notify(describe(), "info");
 				return;
 			}
@@ -63,7 +64,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			config.enabled = cmd === "on" ? true : cmd === "off" ? false : !config.enabled;
-			saveConfig(config);
+			saveConfig(config, path);
 			apply(ctx);
 			ctx.ui.notify(describe(), "info");
 		},

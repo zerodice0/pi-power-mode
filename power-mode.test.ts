@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadConfig, parseConfig, saveConfig } from "./config.ts";
+import { configPath, loadConfig, parseConfig, saveConfig } from "./config.ts";
 import { SHAKE_MARGIN, SHAKE_PATTERN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
 
 test("parseConfig defaults: enabled on, shake off", () => {
@@ -58,4 +58,17 @@ test("shakeRows moves only the border rows and never past the outer width", () =
 
 test("a narrow terminal is not narrowed further", () => {
 	assert.equal(shakeInnerWidth(8), 8);
+});
+
+test("configPath lives in the agent directory unless PI_POWERMODE_CONFIG overrides it", () => {
+	const saved = process.env.PI_POWERMODE_CONFIG;
+	try {
+		delete process.env.PI_POWERMODE_CONFIG;
+		assert.equal(configPath("/agent"), join("/agent", "power-mode.json"));
+		process.env.PI_POWERMODE_CONFIG = "/tmp/x.json";
+		assert.equal(configPath("/agent"), "/tmp/x.json");
+	} finally {
+		if (saved === undefined) delete process.env.PI_POWERMODE_CONFIG;
+		else process.env.PI_POWERMODE_CONFIG = saved;
+	}
 });
