@@ -1,6 +1,6 @@
 // Type-check against the installed pi's own packages without copying them into node_modules.
 import { execFileSync, execSync } from "node:child_process";
-import { existsSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, rmdirSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const piBin = realpathSync(execSync("command -v pi", { shell: "/bin/sh" }).toString().trim());
@@ -17,9 +17,13 @@ if (!modules) throw new Error("Could not locate pi's node_modules");
 // pi supplies these at runtime, so link them only for the type check.
 const links = ["@earendil-works"].map((name) => [join(modules, name), join("node_modules", name)]);
 for (const [, link] of links) if (existsSync(link)) throw new Error(`${link} already exists; remove it first`);
+// This package has no dependencies, so node_modules exists only for the run.
+const createdModulesDir = !existsSync("node_modules");
+mkdirSync("node_modules", { recursive: true });
 for (const [target, link] of links) symlinkSync(target, link);
 try {
 	execFileSync("npx", ["-y", "-p", "typescript@5", "tsc", "-p", ".", "--typeRoots", join(modules, "@types")], { stdio: "inherit" });
 } finally {
 	for (const [, link] of links) rmSync(link);
+	if (createdModulesDir) rmdirSync("node_modules");
 }
