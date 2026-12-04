@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.2] - 2026-12-05
+
+- kidori wears a plain red scarf, knotted on the viewer's right, in every pose. Its three head feathers join the head with rounder edges and the beak ends bluntly; body, colours, poses and timing are unchanged.
+- kidori keeps its default open eyes while dancing and jumping instead of smiling; collapse still shows dizzy and pained eyes.
+- kidori's 24 px frames are drawn by hand in `characters/sources/kidori.txt`, which the generator reads.
+
 ## [0.2.1] - 2026-12-05
 
 - Kitty particle dots now draw directly in the terminal instead of inside pi's frame, so a particle frame no longer makes fullscreen pi repaint every row and re-send the character. Typing 15 characters a second for 5 seconds in a 120x40 fullscreen pi now writes about 900 KiB instead of 2 MiB and clears 3,881 rows instead of 9,840.
