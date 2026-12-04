@@ -11,11 +11,17 @@ import {
 	stripTerminalSequences,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import type { CharacterController } from "./character-controller.ts";
 import { KITTY_Z, encodePng, kittyImageSequence } from "./kitty.ts";
+import { type CharacterLayout, characterLayout, placeSprite } from "./layout.ts";
 import { SHAKE_MARGIN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
+import { paste } from "./sprite.ts";
 
-// Blank row above the editor so particles have somewhere to fly into.
+// Blank row above the editor so particles have somewhere to fly into. With a character showing, the blank space
+// grows to the character's height.
 const SKY_ROWS = 1;
+// Encoded character images kept per editor (poses times positions).
+const CHARACTER_CACHE_SIZE = 64;
 const FRAME_MS = 33;
 const MAX_PARTICLES = 80;
 // Frames the timer may run with no render before bursts still waiting for one are dropped.
@@ -63,7 +69,7 @@ function useKitty(): boolean {
 	}
 }
 
-/** Editors with a running animation, so they can be stopped on reload and shutdown. */
+/** Every editor that has not been stopped, so they can be stopped on reload and shutdown. */
 export const live = new Set<PowerEditor>();
 
 export class PowerEditor extends CustomEditor {
@@ -82,29 +88,40 @@ export class PowerEditor extends CustomEditor {
 	// One image id for the whole effect: every frame re-sends the image under this id.
 	private imageId = allocateImageId();
 	private imageShown = false;
+	// The character has its own image id, so particles and character never replace each other.
+	private characterImageId = allocateImageId();
+	private characterShown = false;
+	private characterImages = new Map<string, string>();
+	private characterGeneration = -1;
+	// Blank lines above the editor in the last render (SKY_ROWS, or the character's height).
+	private skyRows = SKY_ROWS;
 	// Shake: border offsets still to show (one per frame) and the offset of the current frame.
 	private shakeQueue: number[] = [];
 	private shakeOffset = 0;
 
 	/** `isShakeOn` is read on every render, so `/powermode shake on|off` takes effect without a new editor. */
 	private readonly isShakeOn: () => boolean;
+	private readonly controller: CharacterController | undefined;
 
-	constructor(tui: any, theme: any, keybindings: any, isShakeOn: () => boolean = () => false) {
+	constructor(tui: any, theme: any, keybindings: any, isShakeOn: () => boolean = () => false, controller?: CharacterController) {
 		super(tui, theme, keybindings);
 		this.isShakeOn = isShakeOn;
+		this.controller = controller;
+		live.add(this);
 	}
 
 	handleInput(data: string): void {
 		const before = this.getText();
 		super.handleInput(data);
-		if (this.getText() !== before) this.burst();
+		if (this.getText() === before) return;
+		this.burst();
+		if (this.focused) this.controller?.typed();
 	}
 
 	private burst(): void {
 		// An editor that was replaced (for example by /powermode off while pi is busy) must not start an animation
 		// nobody renders.
 		if (!this.focused) return;
-		live.add(this);
 		this.pendingBursts = Math.min(this.pendingBursts + 1, 3);
 		if (this.isShakeOn()) {
 			this.shakeQueue = shakeSequence(Math.random() < 0.5 ? 1 : -1);
@@ -152,12 +169,14 @@ export class PowerEditor extends CustomEditor {
 
 	// Remove the dots from the screen right away. The renderer also deletes the image once its line changes.
 	private clearImage(): void {
-		if (!this.imageShown) return;
+		if (!this.imageShown && !this.characterShown) return;
+		const sequence = (this.imageShown ? deleteKittyImage(this.imageId) : "") + (this.characterShown ? deleteKittyImage(this.characterImageId) : "");
 		this.imageShown = false;
+		this.characterShown = false;
 		try {
-			(this.tui as any).terminal.write(deleteKittyImage(this.imageId));
+			(this.tui as any).terminal.write(sequence);
 		} catch {
-			process.stdout.write(deleteKittyImage(this.imageId));
+			process.stdout.write(sequence);
 		}
 	}
 
@@ -174,7 +193,6 @@ export class PowerEditor extends CustomEditor {
 		if (this.particles.length === 0 && this.pendingBursts === 0 && this.shakeQueue.length === 0) {
 			if (this.timer) clearInterval(this.timer);
 			this.timer = undefined;
-			live.delete(this);
 		}
 		this.tui.requestRender();
 	}
@@ -199,7 +217,7 @@ export class PowerEditor extends CustomEditor {
 	// Draws particles as pixel dots in one transparent PNG that hangs from the sky row and covers
 	// only the bounding box of the dots, so the PNG stays small. The cursor cell is never painted.
 	// With z < 0 the terminal draws typed text over the dots; otherwise text cells are masked too.
-	private drawDots(frame: string[], width: number): void {
+	private drawDots(frame: string[], width: number): { col: number; sequence: string } | undefined {
 		const dims = getCellDimensions();
 		const cw = Math.max(1, Math.round(dims.widthPx));
 		const ch = Math.max(1, Math.round(dims.heightPx));
@@ -235,24 +253,18 @@ export class PowerEditor extends CustomEditor {
 			maxCol = Math.max(maxCol, Math.floor((cx + margin) / cw));
 			maxRow = Math.max(maxRow, Math.floor((cy + margin) / ch));
 		}
-		if (dots.length === 0) {
-			this.imageShown = false;
-			return;
-		}
+		if (dots.length === 0) return undefined;
 		const col0 = Math.max(0, minCol);
 		const cols = Math.min(width - 1, maxCol) - col0 + 1;
 		// The image must not cover blank lines: the renderer would treat them as reserved image rows.
 		let rows = Math.min(frame.length - 1, maxRow) + 1;
-		for (let r = 1; r < rows; r++) {
+		for (let r = Math.max(1, this.skyRows); r < rows; r++) {
 			if (visibleWidth(frame[r]!) === 0) {
 				rows = r;
 				break;
 			}
 		}
-		if (cols < 1 || rows < 1) {
-			this.imageShown = false;
-			return;
-		}
+		if (cols < 1 || rows < 1) return undefined;
 		const w = cols * cw;
 		const h = rows * ch;
 		const rgba = new Uint8Array(w * h * 4);
@@ -274,9 +286,49 @@ export class PowerEditor extends CustomEditor {
 				}
 			}
 		}
-		const seq = kittyImageSequence(encodePng(w, h, rgba), this.imageId, cols, rows);
-		frame[0] = " ".repeat(col0) + seq;
-		this.imageShown = true;
+		return { col: col0, sequence: kittyImageSequence(encodePng(w, h, rgba), this.imageId, cols, rows) };
+	}
+
+	// The character: one transparent PNG that covers the blank lines and the editor's top border row. It stands on
+	// the border line, centred over the cursor cell and kept inside the screen. The PNG is cached per pose and
+	// position because it only changes when the pose or the cursor moves.
+	private drawCharacter(layout: CharacterLayout, width: number): { col: number; sequence: string } | undefined {
+		const controller = this.controller!;
+		const character = controller.character!;
+		controller.visible = true;
+		const pose = controller.poseFor(() => this.tui.requestRender());
+		const { sprite, lift } = character.render(pose, layout.scale);
+		// Without a cursor yet (not focused), stand over the first text column.
+		const cursorCol = this.cursorRow >= 0 ? this.cursorCol : 1;
+		const placed = placeSprite(layout, sprite, lift, cursorCol, this.cursorWidth, width);
+		if (!placed) return undefined;
+		if (this.characterGeneration !== controller.generation) {
+			this.characterImages.clear();
+			this.characterGeneration = controller.generation;
+		}
+		const key = [pose.state, pose.frame, layout.scale, layout.cellW, layout.cellH, sprite.width, sprite.height, placed.cols, placed.x, placed.y].join(":");
+		let sequence = this.characterImages.get(key);
+		if (sequence === undefined) {
+			const rgba = paste(placed.imageWidth, layout.imageHeight, sprite, placed.x, placed.y);
+			sequence = kittyImageSequence(encodePng(placed.imageWidth, layout.imageHeight, rgba), this.characterImageId, placed.cols, layout.imageRows);
+			if (this.characterImages.size >= CHARACTER_CACHE_SIZE) this.characterImages.delete(this.characterImages.keys().next().value!);
+			this.characterImages.set(key, sequence);
+		}
+		return { col: placed.col, sequence };
+	}
+
+	// Both images hang from the first blank line. pi tracks only the first image of a line, so the character comes
+	// first (its rows decide the reserved lines) and the second image deletes itself before it is sent again.
+	private placeImages(frame: string[], character: { col: number; sequence: string } | undefined, dots: { col: number; sequence: string } | undefined): void {
+		const column = (col: number) => `\x1b[${col + 1}G`;
+		let line = "";
+		if (character) line += column(character.col) + character.sequence;
+		if (dots) line += character ? deleteKittyImage(this.imageId) + column(dots.col) + dots.sequence : " ".repeat(dots.col) + dots.sequence;
+		else if (this.imageShown && character) line += deleteKittyImage(this.imageId);
+		if (!character && this.characterShown) line += deleteKittyImage(this.characterImageId);
+		this.imageShown = dots !== undefined;
+		this.characterShown = character !== undefined;
+		if (line) frame[0] = line;
 	}
 
 	// The editor's own rows. With shake on it is drawn narrower and only the top and bottom border rows get the
@@ -293,10 +345,10 @@ export class PowerEditor extends CustomEditor {
 		return shakeRows(rows, new Set([0, bottom]), this.shakeOffset);
 	}
 
-	// Mouse coordinates arrive relative to this component, which has the sky row above the editor and, while
+	// Mouse coordinates arrive relative to this component, which has the blank lines above the editor and, while
 	// shake is on, a left margin and a narrower editor. The editor expects its own coordinates.
 	handleMouse(event: TuiMouseEvent) {
-		const shifted: TuiMouseEvent = { ...event, y: event.y - SKY_ROWS, height: Math.max(0, event.height - SKY_ROWS) };
+		const shifted: TuiMouseEvent = { ...event, y: event.y - this.skyRows, height: Math.max(0, event.height - this.skyRows) };
 		if (this.isShakeOn() && shakeInnerWidth(event.width) !== event.width) {
 			shifted.x = event.x - SHAKE_MARGIN;
 			shifted.width = event.width - 2 * SHAKE_MARGIN;
@@ -306,10 +358,14 @@ export class PowerEditor extends CustomEditor {
 
 	render(width: number): string[] {
 		this.framesWithoutRender = 0;
-		const frame = [...Array.from({ length: SKY_ROWS }, () => ""), ...this.renderEditor(width)];
+		const kitty = useKitty();
+		const layout = this.controller?.character && kitty ? characterLayout(getCellDimensions()) : undefined;
+		if (!layout && this.controller) this.controller.visible = false;
+		this.skyRows = layout?.skyRows ?? SKY_ROWS;
+		const frame = [...Array.from({ length: this.skyRows }, () => ""), ...this.renderEditor(width)];
 
 		this.cursorRow = -1;
-		for (let row = SKY_ROWS; row < frame.length; row++) {
+		for (let row = this.skyRows; row < frame.length; row++) {
 			const idx = frame[row]!.indexOf(CURSOR_MARKER);
 			if (idx >= 0) {
 				this.cursorRow = row;
@@ -322,11 +378,10 @@ export class PowerEditor extends CustomEditor {
 		if (this.cursorRow >= 0) this.spawn();
 		else this.pendingBursts = 0;
 
-		if (useKitty()) this.drawDots(frame, width);
-		else {
-			this.imageShown = false;
-			this.drawGlyphs(frame, width);
-		}
+		let dots: { col: number; sequence: string } | undefined;
+		if (kitty) dots = this.drawDots(frame, width);
+		else this.drawGlyphs(frame, width);
+		this.placeImages(frame, layout ? this.drawCharacter(layout, width) : undefined, dots);
 		return frame;
 	}
 }
