@@ -1,0 +1,373 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { BUILTIN_NAMES, DOT_GRID, STATE_NAMES, builtinCharacter, customCharacter, dotMapFrame, loadDotMap } from "../character.ts";
+import { CharacterImageError, LIMITS, decodeImage, detectFormat, loadImageFile, normalizeDelay } from "../custom-image.ts";
+import { encodePng } from "../kitty.ts";
+import { characterLayout, placeSprite } from "../layout.ts";
+import { COLLAPSE_HOLD_MS, CharacterMachine, DOTMAP_TIMINGS, TYPING_HOLD_MS, frameAt } from "../motion.ts";
+import { boxResize, fitWithin, paste, scaleNearest } from "../sprite.ts";
+
+const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
+const tmp = () => mkdtempSync(join(tmpdir(), "pm-char-"));
+
+// ---- dot maps ----
+
+test("the four built-in characters load with 24 px frames and the expected frame counts", () => {
+	assert.deepEqual([...BUILTIN_NAMES], ["kidori", "bun", "boxbot", "jelly"]);
+	for (const name of BUILTIN_NAMES) {
+		const character = builtinCharacter(name);
+		assert.equal(character.name, name);
+		assert.equal(character.custom, false);
+		for (const state of STATE_NAMES) {
+			for (let frame = 0; frame < DOTMAP_TIMINGS[state].delays.length; frame++) {
+				const { sprite, lift } = character.render({ state, frame }, 2);
+				assert.equal(sprite.width, DOT_GRID * 2);
+				assert.equal(sprite.height, DOT_GRID * 2);
+				assert.equal(lift, 0);
+				assert.ok(sprite.rgba.some((v, i) => i % 4 === 3 && v === 255), `${name} ${state}[${frame}] has pixels`);
+				// Nothing touches the top row: jumps keep their headroom inside the grid.
+				assert.ok(sprite.rgba.subarray(0, sprite.width * 4).every((v, i) => i % 4 !== 3 || v === 0), `${name} ${state}[${frame}] top row empty`);
+			}
+		}
+	}
+});
+
+test("an unknown character name falls back to the default dot map", () => {
+	assert.equal(builtinCharacter("nobody").name, "kidori");
+});
+
+test("dotMapFrame maps palette keys to pixels and rejects bad input", () => {
+	const palette = { a: "#FF8000" };
+	const rows = ["a.", ".a"];
+	const frame = dotMapFrame(rows, palette, 2);
+	assert.deepEqual([...frame.rgba.subarray(0, 4)], [255, 128, 0, 255]);
+	assert.equal(frame.rgba[7], 0);
+	assert.throws(() => dotMapFrame(["a."], palette, 2), /expected 2 rows/);
+	assert.throws(() => dotMapFrame(["a", ".a"], palette, 2), /columns/);
+	assert.throws(() => dotMapFrame(["ab", ".a"], palette, 2), /unknown palette key/);
+	assert.throws(() => dotMapFrame(rows, { a: "orange" }, 2), /bad palette color/);
+});
+
+test("loadDotMap rejects a state with the wrong frame count", () => {
+	const frame = Array.from({ length: 2 }, () => "..");
+	const map = { name: "x", size: 2, palette: {}, states: { idle: [frame], dance: [frame], jump: [frame], collapse: [frame] } };
+	assert.throws(() => loadDotMap(map), /idle needs 2 frames/);
+});
+
+// ---- sprites ----
+
+test("scaleNearest repeats pixels and boxResize averages with alpha", () => {
+	const two = { width: 2, height: 1, rgba: new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]) };
+	const big = scaleNearest(two, 3);
+	assert.equal(big.width, 6);
+	assert.deepEqual([...big.rgba.subarray(8, 12)], [255, 0, 0, 255]);
+	assert.deepEqual([...big.rgba.subarray(12, 16)], [0, 0, 255, 255]);
+	const half = { width: 2, height: 1, rgba: new Uint8Array([200, 100, 50, 255, 0, 0, 0, 0]) };
+	const one = boxResize(half, 1, 1);
+	// A transparent neighbour lowers the alpha but does not darken the colour.
+	assert.deepEqual([...one.rgba], [200, 100, 50, 128]);
+});
+
+test("fitWithin enlarges by whole numbers and shrinks keeping the aspect ratio", () => {
+	const small = { width: 10, height: 5, rgba: new Uint8Array(10 * 5 * 4).fill(255) };
+	assert.deepEqual([fitWithin(small, 40, 40).width, fitWithin(small, 40, 40).height], [40, 20]);
+	assert.deepEqual([fitWithin(small, 45, 45).width, fitWithin(small, 45, 45).height], [40, 20]);
+	const wide = { width: 100, height: 50, rgba: new Uint8Array(100 * 50 * 4).fill(255) };
+	assert.deepEqual([fitWithin(wide, 20, 20).width, fitWithin(wide, 20, 20).height], [20, 10]);
+});
+
+test("paste clips what lies outside the canvas", () => {
+	const dot = { width: 2, height: 2, rgba: new Uint8Array(16).fill(255) };
+	const out = paste(3, 3, dot, 2, 2);
+	assert.equal(out.filter((v, i) => i % 4 === 3 && v === 255).length, 1);
+});
+
+// ---- custom images ----
+
+test("normalizeDelay: 10 ms and below become 100 ms, nothing is faster than 40 ms", () => {
+	assert.equal(normalizeDelay(0), 100);
+	assert.equal(normalizeDelay(10), 100);
+	assert.equal(normalizeDelay(undefined), 100);
+	assert.equal(normalizeDelay(11), 40);
+	assert.equal(normalizeDelay(30), 40);
+	assert.equal(normalizeDelay(40), 40);
+	assert.equal(normalizeDelay(250), 250);
+});
+
+test("an animated GIF decodes to frames and delays", async () => {
+	const image = await loadImageFile(fixture("anim.gif"));
+	assert.ok(image.frames.length > 1);
+	assert.equal(image.delays.length, image.frames.length);
+	assert.ok(image.delays.every((d) => d >= 40));
+	assert.ok(image.frames.every((f) => f.width === 128 && f.height === 128));
+	assert.ok(image.frames.some((f) => f.rgba.some((v, i) => i % 4 === 3 && v > 0)));
+});
+
+test("an APNG and an animated WebP decode like the GIF", async () => {
+	const gif = await loadImageFile(fixture("anim.gif"));
+	for (const name of ["anim.apng", "anim.webp"]) {
+		const image = await loadImageFile(fixture(name));
+		assert.equal(image.frames.length, gif.frames.length, name);
+		assert.equal(image.delays.length, image.frames.length, name);
+		assert.ok(image.delays.every((d) => d >= 40), name);
+		assert.ok(image.frames.every((f) => f.width === 128 && f.height === 128), name);
+		assert.ok(image.frames.some((f) => f.rgba.some((v, i) => i % 4 === 3 && v > 0)), name);
+	}
+});
+
+test("a still PNG decodes to one frame, and a large image is kept at most 160 px", async () => {
+	const png = encodePng(2, 2, new Uint8Array(16).fill(255));
+	const still = await decodeImage(png);
+	assert.equal(still.frames.length, 1);
+	assert.deepEqual([still.frames[0]!.width, still.frames[0]!.height], [2, 2]);
+	assert.deepEqual(still.delays, [100]);
+	const big = await decodeImage(encodePng(400, 200, new Uint8Array(400 * 200 * 4).fill(255)));
+	assert.deepEqual([big.frames[0]!.width, big.frames[0]!.height], [160, 80]);
+});
+
+test("detectFormat reads the magic bytes, not the extension", () => {
+	assert.equal(detectFormat(Buffer.from("GIF89a....")), "gif");
+	assert.equal(detectFormat(encodePng(1, 1, new Uint8Array(4))), "png");
+	assert.equal(detectFormat(Buffer.from("RIFF\0\0\0\0WEBPVP8 ")), "webp");
+	assert.equal(detectFormat(Buffer.from("hello world, not an image")), undefined);
+});
+
+// A PNG whose headers claim a size; only the chunk headers are read before the limits are applied.
+function fakePng(width: number, height: number, frames?: number): Buffer {
+	const chunk = (type: string, data: Buffer) => {
+		const out = Buffer.alloc(12 + data.length);
+		out.writeUInt32BE(data.length, 0);
+		out.write(type, 4, "ascii");
+		data.copy(out, 8);
+		return out;
+	};
+	const ihdr = Buffer.alloc(13);
+	ihdr.writeUInt32BE(width, 0);
+	ihdr.writeUInt32BE(height, 4);
+	const parts = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr)];
+	if (frames !== undefined) {
+		const actl = Buffer.alloc(8);
+		actl.writeUInt32BE(frames, 0);
+		parts.push(chunk("acTL", actl));
+	}
+	parts.push(chunk("IDAT", Buffer.alloc(0)), chunk("IEND", Buffer.alloc(0)));
+	return Buffer.concat(parts);
+}
+
+// A GIF with `count` 1x1 frames; the frame count is checked before any pixel is decoded.
+function fakeGif(count: number): Buffer {
+	const header = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0]);
+	const frame = Buffer.from([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x44, 0x01, 0x00]);
+	return Buffer.concat([header, ...Array.from({ length: count }, () => frame), Buffer.from([0x3b])]);
+}
+
+test("limits: too many frames, too many pixels per frame and too many in total are refused", async () => {
+	await assert.rejects(decodeImage(fakePng(8, 8, LIMITS.frames + 1)), /too many frames/);
+	await assert.rejects(decodeImage(fakePng(3000, 3000)), /too large/);
+	await assert.rejects(decodeImage(fakePng(1500, 1500, 30)), /animation is too large/);
+	await assert.rejects(decodeImage(fakeGif(LIMITS.frames + 1)), /too many frames/);
+});
+
+test("limits: the frame limit itself is allowed by the header check", async () => {
+	// 120 frames with a valid header gets past the limits and fails later only because the data is not a real APNG.
+	await assert.rejects(decodeImage(fakePng(8, 8, LIMITS.frames)), (error: unknown) => error instanceof CharacterImageError && !/too many/.test(error.message));
+});
+
+test("a file over 20 MB, a missing file, a directory and junk are refused with a readable error", async () => {
+	const dir = tmp();
+	const big = join(dir, "big.gif");
+	writeFileSync(big, Buffer.alloc(LIMITS.fileBytes + 1));
+	await assert.rejects(loadImageFile(big), /file is too large/);
+	await assert.rejects(loadImageFile(join(dir, "none.gif")), /cannot read the file/);
+	await assert.rejects(loadImageFile(dir), /not a file/);
+	const junk = join(dir, "junk.gif");
+	writeFileSync(junk, "this is not an image");
+	await assert.rejects(loadImageFile(junk), /not a GIF, PNG or WebP/);
+	const truncated = join(dir, "cut.gif");
+	writeFileSync(truncated, Buffer.from("GIF89a\x10\x00\x10\x00"));
+	await assert.rejects(loadImageFile(truncated), CharacterImageError);
+});
+
+test("a custom character plays the animation when dancing and shows the first frame otherwise", async () => {
+	const image = await loadImageFile(fixture("anim.gif"));
+	const character = customCharacter("anim", image);
+	assert.equal(character.custom, true);
+	assert.deepEqual(character.timings.dance.delays, image.delays);
+	const first = character.render({ state: "idle", frame: 0 }, 2);
+	assert.equal(first.sprite.width <= CHARACTER_FIT(2), true);
+	assert.equal(first.lift, 0);
+	const a = character.render({ state: "dance", frame: 0 }, 2).sprite;
+	const b = character.render({ state: "dance", frame: 1 }, 2).sprite;
+	assert.notDeepEqual([...a.rgba], [...b.rgba]);
+});
+
+const CHARACTER_FIT = (scale: number) => 20 * scale;
+
+test("custom character: jump lifts and returns, collapse flattens and holds, a still image bobs when dancing", () => {
+	const still = { frames: [{ width: 4, height: 4, rgba: new Uint8Array(64).fill(255) }], delays: [100] };
+	const character = customCharacter("still", still);
+	const room = (DOT_GRID - 20) * 2;
+	const lifts = [0, 1, 2, 3].map((frame) => character.render({ state: "jump", frame }, 2).lift);
+	assert.deepEqual(lifts, [0.5, 1, 0.75, 0.3].map((f) => f * room));
+	const standing = character.render({ state: "idle", frame: 0 }, 2).sprite;
+	const flat = character.render({ state: "collapse", frame: 2 }, 2).sprite;
+	assert.equal(flat.height, Math.round(standing.height * 0.5));
+	assert.equal(flat.width, standing.width);
+	assert.deepEqual(character.timings.dance.delays, [250, 250]);
+	assert.equal(character.render({ state: "dance", frame: 0 }, 2).lift, 0);
+	assert.ok(character.render({ state: "dance", frame: 1 }, 2).lift > 0);
+	assert.equal(character.timings.idle.delays[0], Number.POSITIVE_INFINITY);
+});
+
+// ---- state transitions ----
+
+test("frameAt: loops, one-shots and held last frames", () => {
+	const loop = { delays: [500, 500], loop: true };
+	assert.deepEqual(frameAt(loop, 0), { frame: 0, remaining: 500 });
+	assert.deepEqual(frameAt(loop, 499), { frame: 0, remaining: 1 });
+	assert.deepEqual(frameAt(loop, 500), { frame: 1, remaining: 500 });
+	assert.deepEqual(frameAt(loop, 1000), { frame: 0, remaining: 500 });
+	const jump = DOTMAP_TIMINGS.jump;
+	assert.equal(frameAt(jump, 110).frame, 1);
+	assert.equal(frameAt(jump, 200).frame, 2);
+	assert.equal(frameAt(jump, 310).frame, 3);
+	assert.equal(frameAt(jump, 430).remaining, undefined);
+	const collapse = DOTMAP_TIMINGS.collapse;
+	assert.equal(frameAt(collapse, 159).frame, 0);
+	assert.equal(frameAt(collapse, 160).frame, 1);
+	assert.deepEqual(frameAt(collapse, 380), { frame: 2, remaining: undefined });
+	assert.deepEqual(frameAt(collapse, 9999), { frame: 2, remaining: undefined });
+});
+
+test("idle breathes: frame 0 for 500 ms, frame 1 for 500 ms, then again", () => {
+	const m = new CharacterMachine(DOTMAP_TIMINGS, 1000);
+	assert.deepEqual(m.at(1000), { state: "idle", frame: 0, nextChangeAt: 1500 });
+	assert.deepEqual(m.at(1500), { state: "idle", frame: 1, nextChangeAt: 2000 });
+	assert.equal(m.at(2000).frame, 0);
+});
+
+test("typing dances at 250 ms a frame and returns to idle 600 ms after the last key", () => {
+	const m = new CharacterMachine(DOTMAP_TIMINGS, 0);
+	m.typed(100);
+	assert.deepEqual(m.at(100), { state: "dance", frame: 0, nextChangeAt: 350 });
+	assert.equal(m.at(350).frame, 1);
+	m.typed(500); // phase continues, the hold is extended
+	assert.equal(m.at(600).frame, 2);
+	assert.equal(m.at(500 + TYPING_HOLD_MS - 1).state, "dance");
+	const end = m.at(500 + TYPING_HOLD_MS);
+	assert.equal(end.state, "idle");
+	// Last key at 500: the hold ends at 1100 whatever the dance frame boundary.
+	assert.equal(m.at(850).nextChangeAt, 1100);
+});
+
+test("the agent working dances from agent_start to agent_settled", () => {
+	const m = new CharacterMachine(DOTMAP_TIMINGS, 0);
+	m.setWorking(true, 10_000);
+	assert.equal(m.at(10_000).state, "dance");
+	assert.equal(m.at(20_000).state, "dance");
+	assert.equal(m.at(20_000).nextChangeAt! > 20_000, true);
+	m.setWorking(false, 20_000);
+	assert.equal(m.at(20_001).state, "idle");
+});
+
+test("working keeps dancing while typing stops; typing stops dancing only when both are over", () => {
+	const m = new CharacterMachine(DOTMAP_TIMINGS, 0);
+	m.setWorking(true, 0);
+	m.typed(100);
+	assert.equal(m.at(100 + TYPING_HOLD_MS + 1).state, "dance");
+	m.setWorking(false, 2000);
+	assert.equal(m.at(2001).state, "idle");
+});
+
+test("a finished response jumps once with 110/90/110/120 ms frames, then idles", () => {
+	const m = new CharacterMachine(DOTMAP_TIMINGS, 0);
+	m.jump(1000);
+	assert.deepEqual(m.at(1000), { state: "jump", frame: 0, nextChangeAt: 1110 });
+	assert.deepEqual(m.at(1110), { state: "jump", frame: 1, nextChangeAt: 1200 });
+	assert.equal(m.at(1200).frame, 2);
+	assert.equal(m.at(1310).frame, 3);
+	assert.equal(m.at(1430).state, "idle");
+});
+
+test("an error collapses (160 then 220 ms, then the last frame) and holds about two seconds", () => {
+	const m = new CharacterMachine(DOTMAP_TIMINGS, 0);
+	m.setWorking(true, 0);
+	m.collapse(5000);
+	assert.deepEqual(m.at(5000), { state: "collapse", frame: 0, nextChangeAt: 5160 });
+	assert.deepEqual(m.at(5160), { state: "collapse", frame: 1, nextChangeAt: 5380 });
+	// Held: the next change is the end of the hold, not another frame.
+	assert.deepEqual(m.at(5380), { state: "collapse", frame: 2, nextChangeAt: 5000 + COLLAPSE_HOLD_MS });
+	assert.equal(m.at(5000 + COLLAPSE_HOLD_MS - 1).state, "collapse");
+	assert.equal(m.at(5000 + COLLAPSE_HOLD_MS).state, "dance");
+});
+
+test("a jump is ignored while collapsed, and a collapse cancels a running jump", () => {
+	const m = new CharacterMachine(DOTMAP_TIMINGS, 0);
+	m.collapse(1000);
+	m.jump(1500);
+	assert.equal(m.at(1500).state, "collapse");
+	assert.equal(m.at(3000).state, "idle");
+	m.jump(4000);
+	m.collapse(4050);
+	assert.equal(m.at(4060).state, "collapse");
+});
+
+test("switching character resets one-shot animations", () => {
+	const m = new CharacterMachine(DOTMAP_TIMINGS, 0);
+	m.collapse(1000);
+	m.setTimings(DOTMAP_TIMINGS, 1100);
+	assert.equal(m.at(1100).state, "idle");
+});
+
+// ---- layout ----
+
+test("line count follows the cell height: 18 px cells need three blank lines, the image one more", () => {
+	const l = characterLayout({ widthPx: 9, heightPx: 18 });
+	assert.deepEqual([l.scale, l.skyRows, l.imageRows, l.imageHeight, l.footOverlap], [2, 3, 4, 72, 9]);
+	// Taller cells need fewer lines; HiDPI cells scale the sprite instead of adding lines.
+	assert.equal(characterLayout({ widthPx: 12, heightPx: 24 }).skyRows, 2);
+	const hidpi = characterLayout({ widthPx: 18, heightPx: 36 });
+	assert.deepEqual([hidpi.scale, hidpi.skyRows], [4, 3]);
+	// Small cells need more.
+	assert.equal(characterLayout({ widthPx: 7, heightPx: 14 }).skyRows, 3);
+	assert.equal(characterLayout({ widthPx: 5, heightPx: 10 }).skyRows >= 4, true);
+	assert.ok(characterLayout({ widthPx: 0, heightPx: 0 }).skyRows >= 1);
+});
+
+const sprite48 = { width: 48, height: 48, rgba: new Uint8Array(48 * 48 * 4) };
+
+test("the character is centred over the cursor cell", () => {
+	const layout = characterLayout({ widthPx: 9, heightPx: 18 });
+	const p = placeSprite(layout, sprite48, 0, 20, 1, 80)!;
+	// Sprite centre = image left + x + 24 px = centre of column 20.
+	assert.equal(p.col * 9 + p.x + 24, Math.round(20.5 * 9));
+	assert.equal(p.imageWidth, p.cols * 9);
+	assert.ok(p.x >= 0 && p.x + 48 <= p.imageWidth);
+	// Feet sit on the middle of the border row: three blank rows plus half a cell.
+	assert.equal(p.y + 48, 3 * 18 + 9);
+	// A two-column character moves the centre by half a cell.
+	const wide = placeSprite(layout, sprite48, 0, 20, 2, 80)!;
+	assert.ok([4, 5].includes(wide.col * 9 + wide.x - (p.col * 9 + p.x)));
+});
+
+test("the character stays inside the screen at both edges", () => {
+	const layout = characterLayout({ widthPx: 9, heightPx: 18 });
+	const left = placeSprite(layout, sprite48, 0, 0, 1, 80)!;
+	assert.deepEqual([left.col, left.x], [0, 0]);
+	const right = placeSprite(layout, sprite48, 0, 79, 1, 80)!;
+	assert.equal(right.col * 9 + right.x + 48, 80 * 9);
+	assert.ok(right.col + right.cols <= 80);
+	// Nowhere to put it on a screen narrower than the sprite.
+	assert.equal(placeSprite(layout, sprite48, 0, 2, 1, 5), undefined);
+});
+
+test("a lift raises the sprite but never above the image", () => {
+	const layout = characterLayout({ widthPx: 9, heightPx: 18 });
+	const ground = placeSprite(layout, sprite48, 0, 10, 1, 80)!.y;
+	assert.equal(placeSprite(layout, sprite48, 6, 10, 1, 80)!.y, ground - 6);
+	assert.equal(placeSprite(layout, sprite48, 500, 10, 1, 80)!.y, 0);
+});

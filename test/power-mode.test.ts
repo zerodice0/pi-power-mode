@@ -3,36 +3,44 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { configPath, loadConfig, parseConfig, saveConfig } from "./config.ts";
-import { SHAKE_MARGIN, SHAKE_PATTERN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
+import { configPath, loadConfig, parseConfig, saveConfig } from "../config.ts";
+import { SHAKE_MARGIN, SHAKE_PATTERN, shakeInnerWidth, shakeRows, shakeSequence } from "../shake.ts";
 
-test("parseConfig defaults: enabled on, shake off", () => {
-	assert.deepEqual(parseConfig(undefined), { enabled: true, shake: false });
-	assert.deepEqual(parseConfig({}), { enabled: true, shake: false });
-	assert.deepEqual(parseConfig({ enabled: false, shake: true }), { enabled: false, shake: true });
-	assert.deepEqual(parseConfig({ enabled: "no", shake: "yes" }), { enabled: true, shake: false });
-	assert.deepEqual(parseConfig("junk"), { enabled: true, shake: false });
+test("parseConfig defaults: enabled on, shake off, character kidori", () => {
+	assert.deepEqual(parseConfig(undefined), { enabled: true, shake: false, character: "kidori" });
+	assert.deepEqual(parseConfig({}), { enabled: true, shake: false, character: "kidori" });
+	assert.deepEqual(parseConfig({ enabled: false, shake: true, character: "kidori" }), { enabled: false, shake: true, character: "kidori" });
+	assert.deepEqual(parseConfig({ enabled: "no", shake: "yes" }), { enabled: true, shake: false, character: "kidori" });
+	assert.deepEqual(parseConfig("junk"), { enabled: true, shake: false, character: "kidori" });
 });
 
-test("an old config file without shake keeps shake off", () => {
+test("parseConfig keeps a saved character and ignores an empty or non-string one", () => {
+	assert.equal(parseConfig({ character: "jelly" }).character, "jelly");
+	assert.equal(parseConfig({ character: "off" }).character, "off");
+	assert.equal(parseConfig({ character: "/home/me/dance.gif" }).character, "/home/me/dance.gif");
+	assert.equal(parseConfig({ character: "  " }).character, "kidori");
+	assert.equal(parseConfig({ character: 7 }).character, "kidori");
+});
+
+test("an old config file without shake or character keeps shake off and the default character", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pm-"));
 	const file = join(dir, "power-mode.json");
 	writeFileSync(file, '{ "enabled": false }\n');
-	assert.deepEqual(loadConfig(file), { enabled: false, shake: false });
+	assert.deepEqual(loadConfig(file), { enabled: false, shake: false, character: "kidori" });
 });
 
 test("loadConfig falls back to defaults for a missing or broken file", () => {
 	const dir = mkdtempSync(join(tmpdir(), "pm-"));
-	assert.deepEqual(loadConfig(join(dir, "none.json")), { enabled: true, shake: false });
+	assert.deepEqual(loadConfig(join(dir, "none.json")), { enabled: true, shake: false, character: "kidori" });
 	writeFileSync(join(dir, "bad.json"), "{");
-	assert.deepEqual(loadConfig(join(dir, "bad.json")), { enabled: true, shake: false });
+	assert.deepEqual(loadConfig(join(dir, "bad.json")), { enabled: true, shake: false, character: "kidori" });
 });
 
 test("saveConfig round-trips and creates the directory", () => {
 	const file = join(mkdtempSync(join(tmpdir(), "pm-")), "a", "b", "power-mode.json");
-	saveConfig({ enabled: true, shake: true }, file);
-	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { enabled: true, shake: true });
-	assert.deepEqual(loadConfig(file), { enabled: true, shake: true });
+	saveConfig({ enabled: true, shake: true, character: "bun" }, file);
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { enabled: true, shake: true, character: "bun" });
+	assert.deepEqual(loadConfig(file), { enabled: true, shake: true, character: "bun" });
 });
 
 test("the shake pattern moves at most two cells for four frames", () => {

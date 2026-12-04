@@ -1,7 +1,7 @@
 {
   "name": "pi-power-mode",
-  "version": "0.1.0",
-  "description": "Power Mode for pi's input box: particles fly from the cursor while you type, with an optional sideways shake of the editor border.",
+  "version": "0.2.0",
+  "description": "Power Mode for pi's input box: particles fly from the cursor while you type, a dot-art character dances above the box, and the editor border can shake sideways.",
   "type": "module",
   "license": "MIT",
   "author": "zerodice0",
@@ -16,7 +16,8 @@
     "power-mode",
     "editor",
     "particles",
-    "kitty"
+    "kitty",
+    "character"
   ],
   "engines": {
     "node": ">=22.19.0"
@@ -24,6 +25,7 @@
   "files": [
     "*.ts",
     "!*.test.ts",
+    "characters/*.ts",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -35,7 +37,7 @@
   },
   "scripts": {
     "check": "node scripts/check.mjs",
-    "test": "node --test power-mode.test.ts"
+    "test": "node --test test/*.test.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -48,5 +50,10 @@
     "@earendil-works/pi-tui": {
       "optional": true
     }
+  },
+  "dependencies": {
+    "node-webpmux": "^3.2.1",
+    "omggif": "^1.0.10",
+    "upng-js": "^2.1.0"
   }
 }
