@@ -24,7 +24,7 @@ const SKY_ROWS = 1;
 const CHARACTER_CACHE_SIZE = 64;
 const FRAME_MS = 33;
 const MAX_PARTICLES = 80;
-// Frames the timer may run with no render before bursts still waiting for one are dropped.
+// Timer frames without an editor render before waiting bursts are dropped, on both paths.
 const MAX_FRAMES_WITHOUT_RENDER = 6;
 const PARTICLES_PER_KEY = 6;
 const GRAVITY = 0.09;
@@ -100,11 +100,12 @@ export class PowerEditor extends CustomEditor {
 	private cursorWidth = 1;
 	// Keystrokes whose particles spawn on the next render, once the new cursor position is known.
 	private pendingBursts = 0;
-	// On the glyph path, no renders means the editor is no longer on screen.
+	// On the kitty path, only count frames while a burst waits for a render.
 	private framesWithoutRender = 0;
 	// One image id for the whole effect: every frame re-sends the image under this id.
 	private imageId = allocateImageId();
 	private imageShown = false;
+	private dotsSentThisFrame = false;
 	// The character has its own image id, so particles and character never replace each other.
 	private characterImageId = allocateImageId();
 	private characterShown = false;
@@ -139,6 +140,7 @@ export class PowerEditor extends CustomEditor {
 		// An editor that was replaced (for example by /powermode off while pi is busy) must not start an animation
 		// nobody renders.
 		if (!this.focused) return;
+		if (this.pendingBursts === 0 && useKitty()) this.framesWithoutRender = 0;
 		this.pendingBursts = Math.min(this.pendingBursts + 1, 3);
 		if (this.isShakeOn()) {
 			this.shakeQueue = shakeSequence(Math.random() < 0.5 ? 1 : -1);
@@ -170,6 +172,7 @@ export class PowerEditor extends CustomEditor {
 
 	private start(): void {
 		if (this.timer) return;
+		this.dotsSentThisFrame = false;
 		this.timer = setInterval(() => this.tick(), FRAME_MS);
 	}
 
@@ -216,7 +219,8 @@ export class PowerEditor extends CustomEditor {
 			this.shakeQueue = [];
 			this.directFrame = undefined;
 		}
-		if (!kitty && ++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) this.pendingBursts = 0;
+		if ((!kitty || this.pendingBursts > 0) && ++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) this.pendingBursts = 0;
+		this.dotsSentThisFrame = false;
 		for (const p of this.particles) {
 			p.x += p.vx;
 			p.y += p.vy;
@@ -282,7 +286,12 @@ export class PowerEditor extends CustomEditor {
 	private drawDirectDots(): void {
 		const frame = this.directFrame;
 		const rows = frame && this.particles.length > 0 ? this.directVisibleRows(frame) : 0;
-		const dots = frame && rows > 0 ? this.drawDots(frame.width, rows) : undefined;
+		if (!frame || rows <= 0) {
+			this.deleteDots();
+			return;
+		}
+		if (this.dotsSentThisFrame) return;
+		const dots = this.drawDots(frame.width, rows);
 		if (!dots) {
 			this.deleteDots();
 			return;
@@ -293,6 +302,7 @@ export class PowerEditor extends CustomEditor {
 		const remove = this.imageShown ? deleteKittyImage(this.imageId) : "";
 		this.writeTerminal(`\x1b[?2026h\x1b7${move}\x1b[${dots.col + 1}G${remove}${dots.sequence}\x1b8\x1b[?2026l`);
 		this.imageShown = true;
+		this.dotsSentThisFrame = true;
 	}
 
 	private isCursorCell(row: number, col: number): boolean {
@@ -458,8 +468,9 @@ export class PowerEditor extends CustomEditor {
 			const current: DirectFrame = { lines: frame, width, height: this.tui.terminal.rows };
 			this.directFrame = current;
 			if (this.particles.length > 0 || this.imageShown) {
-				// pi writes the frame and positions the cursor synchronously. Its write may delete all
-				// kitty placements, so put the dots back afterwards, even without a particle tick.
+				// pi positions the cursor synchronously; fullscreen can also delete all kitty placements.
+				// Share one transmission per particle frame with tick(). If already sent, the next tick
+				// restores the dots at the current anchor without having to inspect pi's terminal writes.
 				process.nextTick(() => {
 					if (this.directFrame === current) this.drawDirectDots();
 				});
