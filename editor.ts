@@ -1,6 +1,7 @@
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import {
 	CURSOR_MARKER,
+	type TuiMouseEvent,
 	allocateImageId,
 	compositeTuiLine,
 	deleteKittyImage,
@@ -11,7 +12,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { KITTY_Z, encodePng, kittyImageSequence } from "./kitty.ts";
-import { shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
+import { SHAKE_MARGIN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
 
 // Blank row above the editor so particles have somewhere to fly into.
 const SKY_ROWS = 1;
@@ -86,8 +87,11 @@ export class PowerEditor extends CustomEditor {
 	private shakeOffset = 0;
 
 	/** `isShakeOn` is read on every render, so `/powermode shake on|off` takes effect without a new editor. */
-	constructor(tui: any, theme: any, keybindings: any, private readonly isShakeOn: () => boolean = () => false) {
+	private readonly isShakeOn: () => boolean;
+
+	constructor(tui: any, theme: any, keybindings: any, isShakeOn: () => boolean = () => false) {
 		super(tui, theme, keybindings);
+		this.isShakeOn = isShakeOn;
 	}
 
 	handleInput(data: string): void {
@@ -287,6 +291,17 @@ export class PowerEditor extends CustomEditor {
 			while (bottom > 0 && !stripTerminalSequences(rows[bottom]!).startsWith("─")) bottom--;
 		}
 		return shakeRows(rows, new Set([0, bottom]), this.shakeOffset);
+	}
+
+	// Mouse coordinates arrive relative to this component, which has the sky row above the editor and, while
+	// shake is on, a left margin and a narrower editor. The editor expects its own coordinates.
+	handleMouse(event: TuiMouseEvent) {
+		const shifted: TuiMouseEvent = { ...event, y: event.y - SKY_ROWS, height: Math.max(0, event.height - SKY_ROWS) };
+		if (this.isShakeOn() && shakeInnerWidth(event.width) !== event.width) {
+			shifted.x = event.x - SHAKE_MARGIN;
+			shifted.width = event.width - 2 * SHAKE_MARGIN;
+		}
+		return super.handleMouse(shifted);
 	}
 
 	render(width: number): string[] {
