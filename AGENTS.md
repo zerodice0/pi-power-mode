@@ -40,7 +40,6 @@ Tools needed for the full rebuild: `python3`, Pillow (`pip install Pillow`, in a
 - bun: the collapse silhouette reads like a box.
 - jelly: it still faintly resembles another existing character; rethink the shape or colors.
 - The 16 px (`small`) versions are unused and rough (`check_dotmaps.py` warns about them); either improve them for a smaller layout or drop them from the generator.
-- Resolved: kidori's idle feet are fixed and the head is round.
 
 ## Known gaps
 
