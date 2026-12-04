@@ -4,18 +4,24 @@
  * (transparent PNG under the text), otherwise characters.
  *
  * /powermode on|off|status        toggle the effect (saved in ~/.pi/agent/power-mode.json)
+ * /powermode shake on|off         shake the editor's top and bottom border sideways while typing (default off)
  * PI_POWERMODE_RENDER=char|kitty  force the render path
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { loadConfig, saveConfig } from "./config.ts";
 import { PowerEditor, live } from "./editor.ts";
 
+const USAGE = "Usage: /powermode [on|off|status] | /powermode shake [on|off]";
+
 export default function (pi: ExtensionAPI) {
 	const config = loadConfig();
+	const describe = () => `Power Mode: ${config.enabled ? "on" : "off"}, shake: ${config.shake ? "on" : "off"}`;
 
 	const apply = (ctx: { ui: { setEditorComponent: (f: any) => void } }) => {
 		for (const editor of live) editor.stop();
-		ctx.ui.setEditorComponent(config.enabled ? (tui: any, theme: any, kb: any) => new PowerEditor(tui, theme, kb) : undefined);
+		ctx.ui.setEditorComponent(
+			config.enabled ? (tui: any, theme: any, kb: any) => new PowerEditor(tui, theme, kb, () => config.shake) : undefined,
+		);
 	};
 
 	pi.on("session_start", (_event, ctx) => {
@@ -27,19 +33,39 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("powermode", {
-		description: "Toggle Power Mode (particles while typing): on | off | status",
-		getArgumentCompletions: (prefix) =>
-			["on", "off", "status"].filter((s) => s.startsWith(prefix)).map((s) => ({ value: s, label: s })),
+		description: "Power Mode (particles while typing): on | off | status | shake on|off",
+		getArgumentCompletions: (prefix) => {
+			const words = prefix.split(/\s+/);
+			if (words.length > 1) {
+				if (words[0] !== "shake") return null;
+				return ["on", "off"].filter((s) => s.startsWith(words[1]!)).map((s) => ({ value: `shake ${s}`, label: s }));
+			}
+			return ["on", "off", "status", "shake"].filter((s) => s.startsWith(prefix)).map((s) => ({ value: s, label: s }));
+		},
 		handler: async (args, ctx) => {
-			const arg = args.trim();
-			if (arg === "status") {
-				ctx.ui.notify(`Power Mode: ${config.enabled ? "on" : "off"}`, "info");
+			const [cmd = "", value] = args.trim().split(/\s+/);
+			if (cmd === "status") {
+				ctx.ui.notify(describe(), "info");
 				return;
 			}
-			config.enabled = arg === "on" ? true : arg === "off" ? false : !config.enabled;
+			if (cmd === "shake") {
+				if (value !== undefined && value !== "on" && value !== "off") {
+					ctx.ui.notify(USAGE, "warning");
+					return;
+				}
+				config.shake = value === undefined ? !config.shake : value === "on";
+				saveConfig(config);
+				ctx.ui.notify(describe(), "info");
+				return;
+			}
+			if (cmd !== "" && cmd !== "on" && cmd !== "off") {
+				ctx.ui.notify(USAGE, "warning");
+				return;
+			}
+			config.enabled = cmd === "on" ? true : cmd === "off" ? false : !config.enabled;
 			saveConfig(config);
 			apply(ctx);
-			ctx.ui.notify(`Power Mode: ${config.enabled ? "on" : "off"}`, "info");
+			ctx.ui.notify(describe(), "info");
 		},
 	});
 }

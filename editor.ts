@@ -11,6 +11,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { KITTY_Z, encodePng, kittyImageSequence } from "./kitty.ts";
+import { shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
 
 // Blank row above the editor so particles have somewhere to fly into.
 const SKY_ROWS = 1;
@@ -71,6 +72,15 @@ export class PowerEditor extends CustomEditor {
 	// One image id for the whole effect: every frame re-sends the image under this id.
 	private imageId = allocateImageId();
 	private imageShown = false;
+	// Shake: border offsets still to show (one per frame) and the offset of the current frame.
+	private shakeQueue: number[] = [];
+	private shakeOffset = 0;
+
+	/** `isShakeOn` is read on every render, so `/powermode shake on|off` takes effect without a new editor. */
+	constructor(tui: any, theme: any, keybindings: any, private readonly isShakeOn: () => boolean = () => false) {
+		super(tui, theme, keybindings);
+	}
+
 	handleInput(data: string): void {
 		const before = this.getText();
 		super.handleInput(data);
@@ -80,6 +90,10 @@ export class PowerEditor extends CustomEditor {
 	private burst(): void {
 		live.add(this);
 		this.pendingBursts = Math.min(this.pendingBursts + 1, 3);
+		if (this.isShakeOn()) {
+			this.shakeQueue = shakeSequence(Math.random() < 0.5 ? 1 : -1);
+			this.shakeOffset = this.shakeQueue.shift() ?? 0;
+		}
 		this.start();
 	}
 
@@ -114,6 +128,8 @@ export class PowerEditor extends CustomEditor {
 		this.timer = undefined;
 		this.particles = [];
 		this.pendingBursts = 0;
+		this.shakeQueue = [];
+		this.shakeOffset = 0;
 		live.delete(this);
 		this.clearImage();
 	}
@@ -137,7 +153,8 @@ export class PowerEditor extends CustomEditor {
 			p.life--;
 		}
 		this.particles = this.particles.filter((p) => p.life > 0);
-		if (this.particles.length === 0 && this.pendingBursts === 0) {
+		this.shakeOffset = this.shakeQueue.shift() ?? 0;
+		if (this.particles.length === 0 && this.pendingBursts === 0 && this.shakeQueue.length === 0) {
 			if (this.timer) clearInterval(this.timer);
 			this.timer = undefined;
 			live.delete(this);
@@ -241,8 +258,22 @@ export class PowerEditor extends CustomEditor {
 		this.imageShown = true;
 	}
 
+	// The editor's own rows. With shake on it is drawn narrower and only the top and bottom border rows get the
+	// shake offset, so the rows with text stay in place and the cursor column stays valid for the particles.
+	private renderEditor(width: number): string[] {
+		if (!this.isShakeOn() || shakeInnerWidth(width) === width) return super.render(width);
+		const rows = super.render(shakeInnerWidth(width));
+		const visible = (this as any).renderedVisibleLineCount;
+		let bottom = typeof visible === "number" ? 1 + visible : -1;
+		if (bottom < 1 || bottom >= rows.length) {
+			bottom = rows.length - 1;
+			while (bottom > 0 && !stripTerminalSequences(rows[bottom]!).startsWith("─")) bottom--;
+		}
+		return shakeRows(rows, new Set([0, bottom]), this.shakeOffset);
+	}
+
 	render(width: number): string[] {
-		const frame = [...Array.from({ length: SKY_ROWS }, () => ""), ...super.render(width)];
+		const frame = [...Array.from({ length: SKY_ROWS }, () => ""), ...this.renderEditor(width)];
 
 		this.cursorRow = -1;
 		for (let row = SKY_ROWS; row < frame.length; row++) {

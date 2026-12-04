@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { loadConfig, parseConfig, saveConfig } from "./config.ts";
+import { SHAKE_MARGIN, SHAKE_PATTERN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
+
+test("parseConfig defaults: enabled on, shake off", () => {
+	assert.deepEqual(parseConfig(undefined), { enabled: true, shake: false });
+	assert.deepEqual(parseConfig({}), { enabled: true, shake: false });
+	assert.deepEqual(parseConfig({ enabled: false, shake: true }), { enabled: false, shake: true });
+	assert.deepEqual(parseConfig({ enabled: "no", shake: "yes" }), { enabled: true, shake: false });
+	assert.deepEqual(parseConfig("junk"), { enabled: true, shake: false });
+});
+
+test("an old config file without shake keeps shake off", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pm-"));
+	const file = join(dir, "power-mode.json");
+	writeFileSync(file, '{ "enabled": false }\n');
+	assert.deepEqual(loadConfig(file), { enabled: false, shake: false });
+});
+
+test("loadConfig falls back to defaults for a missing or broken file", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pm-"));
+	assert.deepEqual(loadConfig(join(dir, "none.json")), { enabled: true, shake: false });
+	writeFileSync(join(dir, "bad.json"), "{");
+	assert.deepEqual(loadConfig(join(dir, "bad.json")), { enabled: true, shake: false });
+});
+
+test("saveConfig round-trips and creates the directory", () => {
+	const file = join(mkdtempSync(join(tmpdir(), "pm-")), "a", "b", "power-mode.json");
+	saveConfig({ enabled: true, shake: true }, file);
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { enabled: true, shake: true });
+	assert.deepEqual(loadConfig(file), { enabled: true, shake: true });
+});
+
+test("the shake pattern moves at most two cells for four frames", () => {
+	assert.equal(SHAKE_PATTERN.length, 4);
+	assert.ok(SHAKE_PATTERN.every((o) => Math.abs(o) <= SHAKE_MARGIN));
+	assert.deepEqual(shakeSequence(-1), SHAKE_PATTERN.map((o) => -o));
+});
+
+test("shakeRows moves only the border rows and never past the outer width", () => {
+	const width = 40;
+	const inner = shakeInnerWidth(width);
+	assert.equal(inner, width - 2 * SHAKE_MARGIN);
+	const rows = ["-".repeat(inner), "text".padEnd(inner), "-".repeat(inner), "menu".padEnd(inner)];
+	for (const offset of [2, -2, 1, -1, 0]) {
+		const out = shakeRows(rows, new Set([0, 2]), offset);
+		assert.equal(out[1], "  text".padEnd(inner + SHAKE_MARGIN));
+		assert.equal(out[3], "  menu".padEnd(inner + SHAKE_MARGIN));
+		assert.equal(out[0].indexOf("-"), SHAKE_MARGIN + offset);
+		assert.equal(out[2].indexOf("-"), SHAKE_MARGIN + offset);
+		assert.ok(out.every((r) => r.length <= width));
+	}
+});
+
+test("a narrow terminal is not narrowed further", () => {
+	assert.equal(shakeInnerWidth(8), 8);
+});
