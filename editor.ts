@@ -1,0 +1,267 @@
+import { CustomEditor } from "@earendil-works/pi-coding-agent";
+import {
+	CURSOR_MARKER,
+	allocateImageId,
+	compositeTuiLine,
+	deleteKittyImage,
+	getCapabilities,
+	getCellDimensions,
+	sliceByColumn,
+	stripTerminalSequences,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
+import { KITTY_Z, encodePng, kittyImageSequence } from "./kitty.ts";
+
+// Blank row above the editor so particles have somewhere to fly into.
+const SKY_ROWS = 1;
+const FRAME_MS = 33;
+const MAX_PARTICLES = 80;
+const PARTICLES_PER_KEY = 6;
+const GRAVITY = 0.09;
+const GLYPHS = ["*", "+", "•", "·", "x", "o"];
+// Dots are 3..6 px wide for an 18 px tall cell (scaled for other cell sizes); the largest sets the image margin.
+const DOT_MIN_PX = 3;
+const DOT_MAX_PX = 6;
+// Dots start on the top edge of the cursor cell so they are visible right away (the cursor cell itself is never painted).
+const DOT_SPAWN_LIFT = 0.45;
+
+type Particle = { x: number; y: number; vx: number; vy: number; life: number; maxLife: number; glyph: string; size: number; rgb: [number, number, number] };
+
+function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
+	const f = (n: number) => {
+		const k = (n + h / 60) % 6;
+		return Math.round(255 * (v - v * s * Math.max(0, Math.min(k, 4 - k, 1))));
+	};
+	return [f(5), f(3), f(1)];
+}
+
+// Particles may cover blank cells and the editor border, but never typed text.
+function isFreeCell(line: string, col: number): boolean {
+	const cell = stripTerminalSequences(sliceByColumn(line, col, 1));
+	if (cell === "" || cell === " ") return true;
+	const code = cell.codePointAt(0)!;
+	return code >= 0x2500 && code <= 0x257f;
+}
+
+// ---- Kitty pixel path ----
+
+function useKitty(): boolean {
+	const forced = process.env.PI_POWERMODE_RENDER;
+	if (forced === "char") return false;
+	if (forced === "kitty") return true;
+	if (process.env.TMUX) return false;
+	try {
+		return getCapabilities().images === "kitty";
+	} catch {
+		return false;
+	}
+}
+
+/** Editors with a running animation, so they can be stopped on reload and shutdown. */
+export const live = new Set<PowerEditor>();
+
+export class PowerEditor extends CustomEditor {
+	private particles: Particle[] = [];
+	private timer?: ReturnType<typeof setInterval>;
+	// Cursor cell in the last rendered frame, in frame coordinates (row 0 is the first sky row).
+	private cursorRow = -1;
+	private cursorCol = -1;
+	// Keystrokes whose particles spawn on the next render, once the new cursor position is known.
+	private pendingBursts = 0;
+	// One image id for the whole effect: every frame re-sends the image under this id.
+	private imageId = allocateImageId();
+	private imageShown = false;
+	handleInput(data: string): void {
+		const before = this.getText();
+		super.handleInput(data);
+		if (this.getText() !== before) this.burst();
+	}
+
+	private burst(): void {
+		live.add(this);
+		this.pendingBursts = Math.min(this.pendingBursts + 1, 3);
+		this.start();
+	}
+
+	private spawn(): void {
+		for (; this.pendingBursts > 0; this.pendingBursts--) {
+			const hue = Math.random() * 360;
+			for (let i = 0; i < PARTICLES_PER_KEY; i++) {
+				const maxLife = 10 + Math.floor(Math.random() * 10);
+				this.particles.push({
+					x: this.cursorCol,
+					y: this.cursorRow,
+					vx: (Math.random() - 0.5) * 1.6,
+					vy: -0.35 - Math.random() * 0.6,
+					life: maxLife,
+					maxLife,
+					glyph: GLYPHS[Math.floor(Math.random() * GLYPHS.length)]!,
+					size: DOT_MIN_PX + Math.floor(Math.random() * (DOT_MAX_PX - DOT_MIN_PX + 1)),
+					rgb: hsvToRgb((hue + Math.random() * 60) % 360, 0.75, 1),
+				});
+			}
+		}
+		if (this.particles.length > MAX_PARTICLES) this.particles.splice(0, this.particles.length - MAX_PARTICLES);
+	}
+
+	private start(): void {
+		if (this.timer) return;
+		this.timer = setInterval(() => this.tick(), FRAME_MS);
+	}
+
+	stop(): void {
+		if (this.timer) clearInterval(this.timer);
+		this.timer = undefined;
+		this.particles = [];
+		this.pendingBursts = 0;
+		live.delete(this);
+		this.clearImage();
+	}
+
+	// Remove the dots from the screen right away. The renderer also deletes the image once its line changes.
+	private clearImage(): void {
+		if (!this.imageShown) return;
+		this.imageShown = false;
+		try {
+			(this.tui as any).terminal.write(deleteKittyImage(this.imageId));
+		} catch {
+			process.stdout.write(deleteKittyImage(this.imageId));
+		}
+	}
+
+	private tick(): void {
+		for (const p of this.particles) {
+			p.x += p.vx;
+			p.y += p.vy;
+			p.vy += GRAVITY;
+			p.life--;
+		}
+		this.particles = this.particles.filter((p) => p.life > 0);
+		if (this.particles.length === 0 && this.pendingBursts === 0) {
+			if (this.timer) clearInterval(this.timer);
+			this.timer = undefined;
+			live.delete(this);
+		}
+		this.tui.requestRender();
+	}
+
+	private drawGlyphs(frame: string[], width: number): void {
+		for (const p of this.particles) {
+			const row = Math.round(p.y);
+			const col = Math.round(p.x);
+			if (row < 0 || row >= frame.length || col < 0 || col >= width) continue;
+			if (row === this.cursorRow && col === this.cursorCol) continue;
+			if (!isFreeCell(frame[row]!, col)) continue;
+			const fade = 0.35 + 0.65 * (p.life / p.maxLife);
+			const [r, g, b] = p.rgb.map((c) => Math.round(c * fade));
+			frame[row] = compositeTuiLine(frame[row]!, `\x1b[38;2;${r};${g};${b}m${p.glyph}\x1b[39m`, col, 1, width);
+		}
+	}
+
+	// Draws particles as pixel dots in one transparent PNG that hangs from the sky row and covers
+	// only the bounding box of the dots, so the PNG stays small. The cursor cell is never painted.
+	// With z < 0 the terminal draws typed text over the dots; otherwise text cells are masked too.
+	private drawDots(frame: string[], width: number): void {
+		const dims = getCellDimensions();
+		const cw = Math.max(1, Math.round(dims.widthPx));
+		const ch = Math.max(1, Math.round(dims.heightPx));
+		// Dot sizes are written for an 18 px tall cell; scale them for HiDPI cells.
+		const unit = ch / 18;
+		const margin = DOT_MAX_PX * unit;
+		type Dot = { cx: number; cy: number; size: number; rgb: [number, number, number]; a: number };
+		const dots: Dot[] = [];
+		const blocked = new Map<number, boolean>();
+		const isBlocked = (row: number, col: number): boolean => {
+			if (row === this.cursorRow && col === this.cursorCol) return true;
+			if (KITTY_Z < 0) return false;
+			const key = row * 100000 + col;
+			let v = blocked.get(key);
+			if (v === undefined) {
+				v = !isFreeCell(frame[row]!, col);
+				blocked.set(key, v);
+			}
+			return v;
+		};
+		let minCol = Infinity;
+		let maxCol = -Infinity;
+		let maxRow = -Infinity;
+		for (const p of this.particles) {
+			const cx = (p.x + 0.5) * cw;
+			const cy = (p.y + 0.5 - DOT_SPAWN_LIFT) * ch;
+			const col = Math.floor(cx / cw);
+			const row = Math.floor(cy / ch);
+			if (row < 0 || row >= frame.length || col < 0 || col >= width) continue;
+			const [r, g, b] = p.rgb;
+			dots.push({ cx, cy, size: Math.max(2, Math.round(p.size * unit)), rgb: [r, g, b], a: Math.round(255 * (0.35 + 0.65 * (p.life / p.maxLife))) });
+			minCol = Math.min(minCol, Math.floor((cx - margin) / cw));
+			maxCol = Math.max(maxCol, Math.floor((cx + margin) / cw));
+			maxRow = Math.max(maxRow, Math.floor((cy + margin) / ch));
+		}
+		if (dots.length === 0) {
+			this.imageShown = false;
+			return;
+		}
+		const col0 = Math.max(0, minCol);
+		const cols = Math.min(width - 1, maxCol) - col0 + 1;
+		// The image must not cover blank lines: the renderer would treat them as reserved image rows.
+		let rows = Math.min(frame.length - 1, maxRow) + 1;
+		for (let r = 1; r < rows; r++) {
+			if (visibleWidth(frame[r]!) === 0) {
+				rows = r;
+				break;
+			}
+		}
+		if (cols < 1 || rows < 1) {
+			this.imageShown = false;
+			return;
+		}
+		const w = cols * cw;
+		const h = rows * ch;
+		const rgba = new Uint8Array(w * h * 4);
+		for (const d of dots) {
+			const x0 = Math.round(d.cx - d.size / 2);
+			const y0 = Math.round(d.cy - d.size / 2);
+			for (let y = y0; y < y0 + d.size; y++) {
+				for (let x = x0; x < x0 + d.size; x++) {
+					const ix = x - col0 * cw;
+					if (ix < 0 || ix >= w || y < 0 || y >= h) continue;
+					if (isBlocked(Math.floor(y / ch), Math.floor(x / cw))) continue;
+					// Round the corners of the larger dots.
+					if (d.size >= 3 && (x === x0 || x === x0 + d.size - 1) && (y === y0 || y === y0 + d.size - 1)) continue;
+					const o = (y * w + ix) * 4;
+					rgba[o] = d.rgb[0];
+					rgba[o + 1] = d.rgb[1];
+					rgba[o + 2] = d.rgb[2];
+					rgba[o + 3] = Math.max(rgba[o + 3]!, d.a);
+				}
+			}
+		}
+		const seq = kittyImageSequence(encodePng(w, h, rgba), this.imageId, cols, rows);
+		frame[0] = " ".repeat(col0) + seq;
+		this.imageShown = true;
+	}
+
+	render(width: number): string[] {
+		const frame = [...Array.from({ length: SKY_ROWS }, () => ""), ...super.render(width)];
+
+		this.cursorRow = -1;
+		for (let row = SKY_ROWS; row < frame.length; row++) {
+			const idx = frame[row]!.indexOf(CURSOR_MARKER);
+			if (idx >= 0) {
+				this.cursorRow = row;
+				this.cursorCol = visibleWidth(frame[row]!.slice(0, idx));
+				break;
+			}
+		}
+
+		if (this.cursorRow >= 0) this.spawn();
+		else this.pendingBursts = 0;
+
+		if (useKitty()) this.drawDots(frame, width);
+		else {
+			this.imageShown = false;
+			this.drawGlyphs(frame, width);
+		}
+		return frame;
+	}
+}
