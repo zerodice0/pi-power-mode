@@ -52,13 +52,19 @@ export default function (pi: ExtensionAPI) {
 		);
 	};
 
+	// Bumped by every /powermode character, so a slow image read cannot overwrite a newer choice.
+	let characterChoice = 0;
+
 	pi.on("session_start", (_event, ctx) => {
-		if (!config.enabled) return;
-		apply(ctx);
-		// A custom image is read in the background; the default character shows until it is ready.
+		if (config.enabled) apply(ctx);
+		// A custom image is read in the background (even while Power Mode is off, so turning it on later shows it);
+		// the default character shows until it is ready.
 		if (config.character !== CHARACTER_OFF && !isBuiltinName(config.character)) {
+			const choice = ++characterChoice;
 			resolveCharacter(config.character).then(
-				(character) => controller.setCharacter(character),
+				(character) => {
+					if (choice === characterChoice) controller.setCharacter(character);
+				},
 				(error) => ctx.ui.notify(`Power Mode: ${error instanceof Error ? error.message : String(error)}; showing ${DEFAULT_CHARACTER_NAME}`, "warning"),
 			);
 		}
@@ -111,10 +117,14 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				const wanted = choice === "default" ? DEFAULT_CHARACTER_NAME : choice === CHARACTER_OFF || isBuiltinName(choice) ? choice : expandPath(choice, ctx.cwd);
+				const ticket = ++characterChoice;
 				try {
-					controller.setCharacter(await resolveCharacter(wanted));
+					const character = await resolveCharacter(wanted);
+					if (ticket !== characterChoice) return;
+					controller.setCharacter(character);
 					config.character = wanted;
 				} catch (error) {
+					if (ticket !== characterChoice) return;
 					ctx.ui.notify(`Power Mode: ${error instanceof Error ? error.message : String(error)}; back to ${DEFAULT_CHARACTER_NAME}`, "warning");
 					controller.setCharacter(builtinCharacter(DEFAULT_CHARACTER_NAME));
 					config.character = DEFAULT_CHARACTER_NAME;

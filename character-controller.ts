@@ -1,5 +1,5 @@
 import type { Character } from "./character.ts";
-import { CharacterMachine, type Pose } from "./motion.ts";
+import { CharacterMachine, type Pose, stillIdlePose } from "./motion.ts";
 
 /**
  * Shared between the extension's event handlers and the editor. It owns the animation state and one timer that
@@ -50,12 +50,33 @@ export class CharacterController {
 		this.wake();
 	}
 
-	/** Called by the editor on every render: returns the current pose and schedules the render for the next change. */
-	poseFor(requestRender: () => void): Pose {
+	/**
+	 * The current pose. With `stillIdle` the idle clip is one fixed frame that never asks for a render (fullscreen
+	 * pi repaints the whole screen whenever an image row changes, so a moving idle would repaint it all the time).
+	 */
+	peek(stillIdle = false): Pose {
+		const pose = this.machine.at(this.now());
+		return stillIdle ? stillIdlePose(pose) : pose;
+	}
+
+	/** The editor drew `pose`: remember it is on screen and schedule the render for the next change. */
+	shown(pose: Pose, requestRender: () => void): void {
 		this.request = requestRender;
-		const now = this.now();
-		const pose = this.machine.at(now);
-		this.arm(pose.nextChangeAt === undefined ? undefined : Math.max(1, pose.nextChangeAt - now));
+		this.visible = true;
+		this.arm(pose.nextChangeAt === undefined ? undefined : Math.max(1, pose.nextChangeAt - this.now()));
+	}
+
+	/** The editor did not draw the character (no room, other path): events and timers stop asking for renders. */
+	hidden(): void {
+		this.visible = false;
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = undefined;
+	}
+
+	/** Pose for this render, scheduling the next render. Shorthand for `peek` and `shown`. */
+	poseFor(requestRender: () => void, stillIdle = false): Pose {
+		const pose = this.peek(stillIdle);
+		this.shown(pose, requestRender);
 		return pose;
 	}
 

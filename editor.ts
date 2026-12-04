@@ -173,6 +173,16 @@ export class PowerEditor extends CustomEditor {
 		const sequence = (this.imageShown ? deleteKittyImage(this.imageId) : "") + (this.characterShown ? deleteKittyImage(this.characterImageId) : "");
 		this.imageShown = false;
 		this.characterShown = false;
+		this.writeTerminal(sequence);
+	}
+
+	private deleteDots(): void {
+		if (!this.imageShown) return;
+		this.imageShown = false;
+		this.writeTerminal(deleteKittyImage(this.imageId));
+	}
+
+	private writeTerminal(sequence: string): void {
 		try {
 			(this.tui as any).terminal.write(sequence);
 		} catch {
@@ -181,7 +191,12 @@ export class PowerEditor extends CustomEditor {
 	}
 
 	private tick(): void {
-		if (++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) this.pendingBursts = 0;
+		if (++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) {
+			this.pendingBursts = 0;
+			// While the character shares the line, pi does not track the dots image, so the renderer cannot delete it
+			// when something else (a selector) replaces the editor. Delete it here.
+			this.deleteDots();
+		}
 		for (const p of this.particles) {
 			p.x += p.vx;
 			p.y += p.vy;
@@ -295,13 +310,17 @@ export class PowerEditor extends CustomEditor {
 	private drawCharacter(layout: CharacterLayout, width: number): { col: number; sequence: string } | undefined {
 		const controller = this.controller!;
 		const character = controller.character!;
-		controller.visible = true;
-		const pose = controller.poseFor(() => this.tui.requestRender());
+		const pose = controller.peek((this.tui as any).mode === "fullscreen");
 		const { sprite, lift } = character.render(pose, layout.scale);
 		// Without a cursor yet (not focused), stand over the first text column.
 		const cursorCol = this.cursorRow >= 0 ? this.cursorCol : 1;
 		const placed = placeSprite(layout, sprite, lift, cursorCol, this.cursorWidth, width);
-		if (!placed) return undefined;
+		if (!placed) {
+			controller.hidden();
+			return undefined;
+		}
+		// Only a character that was really placed keeps the animation timer running.
+		controller.shown(pose, () => this.tui.requestRender());
 		if (this.characterGeneration !== controller.generation) {
 			this.characterImages.clear();
 			this.characterGeneration = controller.generation;
@@ -360,7 +379,7 @@ export class PowerEditor extends CustomEditor {
 		this.framesWithoutRender = 0;
 		const kitty = useKitty();
 		const layout = this.controller?.character && kitty ? characterLayout(getCellDimensions()) : undefined;
-		if (!layout && this.controller) this.controller.visible = false;
+		if (!layout) this.controller?.hidden();
 		this.skyRows = layout?.skyRows ?? SKY_ROWS;
 		const frame = [...Array.from({ length: this.skyRows }, () => ""), ...this.renderEditor(width)];
 

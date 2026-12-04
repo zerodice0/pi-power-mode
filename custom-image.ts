@@ -1,4 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import omggif from "omggif";
 import webpmux from "node-webpmux";
 import UPNG from "upng-js";
@@ -8,14 +9,14 @@ import { type Sprite, limitSize } from "./sprite.ts";
 const { GifReader } = omggif;
 const { Image: WebPImage } = webpmux;
 
-/** What a custom character image may cost. Decoding runs on the main thread, so the limits are tight. */
+/** What a custom character image may cost. Decoding runs on pi's main thread, so the limits are tight. */
 export const LIMITS = {
 	fileBytes: 20 * 1024 * 1024,
 	frames: 120,
 	/** Width times height of one frame. */
 	framePixels: 4 * 1024 * 1024,
 	/** Width times height times frame count. */
-	totalPixels: 40_000_000,
+	totalPixels: 16_000_000,
 };
 /** Frames are kept at most this many pixels per side; the renderer shrinks them further. */
 const KEEP_SIDE = 160;
@@ -55,12 +56,17 @@ export function detectFormat(buf: Uint8Array): Format | undefined {
 	return undefined;
 }
 
-/** Reads width, height and frame count from the PNG chunk headers, before any pixel is inflated. */
+/**
+ * Reads width, height and frame count from the PNG chunk headers, before any pixel is inflated. The frame count is
+ * the larger of the declared one (acTL) and the number of frame control chunks (fcTL) actually present, because the
+ * decoder inflates every fcTL frame whatever acTL says.
+ */
 export function probePng(buf: Uint8Array): { width: number; height: number; frames: number } {
 	const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 	let width = 0;
 	let height = 0;
-	let frames = 1;
+	let declared = 1;
+	let controlChunks = 0;
 	for (let pos = 8; pos + 8 <= buf.length; ) {
 		const length = view.getUint32(pos);
 		const type = String.fromCharCode(...buf.subarray(pos + 4, pos + 8));
@@ -68,20 +74,22 @@ export function probePng(buf: Uint8Array): { width: number; height: number; fram
 			width = view.getUint32(pos + 8);
 			height = view.getUint32(pos + 12);
 		} else if (type === "acTL" && pos + 12 <= buf.length) {
-			frames = view.getUint32(pos + 8);
-		} else if (type === "IDAT" || type === "IEND") {
+			declared = view.getUint32(pos + 8);
+		} else if (type === "fcTL") {
+			controlChunks++;
+		} else if (type === "IEND") {
 			break;
 		}
 		pos += 12 + length;
 	}
-	return { width, height, frames };
+	return { width, height, frames: Math.max(declared, controlChunks) };
 }
 
 function toSprite(rgba: Uint8Array, width: number, height: number): Sprite {
 	return limitSize({ width, height, rgba }, KEEP_SIDE);
 }
 
-function decodeGif(buf: Uint8Array): DecodedImage {
+async function decodeGif(buf: Uint8Array): Promise<DecodedImage> {
 	const reader = new GifReader(buf);
 	const { width, height } = reader;
 	checkSize(width, height, reader.numFrames());
@@ -90,6 +98,7 @@ function decodeGif(buf: Uint8Array): DecodedImage {
 	const delays: number[] = [];
 	let saved: Uint8Array | undefined;
 	for (let i = 0; i < reader.numFrames(); i++) {
+		if (i > 0) await yieldToEventLoop();
 		const info = reader.frameInfo(i);
 		delays.push(normalizeDelay(info.delay * 10));
 		// Disposal 3 restores the canvas as it was before this frame was drawn.
@@ -115,15 +124,21 @@ function decodeGif(buf: Uint8Array): DecodedImage {
 	return { frames, delays };
 }
 
-function decodePng(buf: Uint8Array): DecodedImage {
+async function decodePng(buf: Uint8Array): Promise<DecodedImage> {
 	const { width, height, frames: count } = probePng(buf);
 	checkSize(width, height, Math.max(1, count));
+	await yieldToEventLoop();
 	const img = UPNG.decode(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);
+	// The headers were checked first; check what the decoder really produced as well.
+	checkSize(img.width, img.height, Math.max(1, img.frames.length));
+	await yieldToEventLoop();
 	const rgbaFrames = UPNG.toRGBA8(img);
-	return {
-		frames: rgbaFrames.map((f) => toSprite(new Uint8Array(f), img.width, img.height)),
-		delays: rgbaFrames.map((_, i) => normalizeDelay(img.frames[i]?.delay)),
-	};
+	const frames: Sprite[] = [];
+	for (let i = 0; i < rgbaFrames.length; i++) {
+		if (i > 0) await yieldToEventLoop();
+		frames.push(toSprite(new Uint8Array(rgbaFrames[i]!), img.width, img.height));
+	}
+	return { frames, delays: rgbaFrames.map((_, i) => normalizeDelay(img.frames[i]?.delay)) };
 }
 
 let webpReady = false;
@@ -145,12 +160,19 @@ async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
 	const delays: number[] = [];
 	for (let i = 0; i < image.frames.length; i++) {
 		const f = image.frames[i]!;
+		// The ANMF offsets are stored halved: the real pixel offset is twice the value node-webpmux reports.
+		const left = f.x * 2;
+		const top = f.y * 2;
+		if (f.width < 1 || f.height < 1 || left + f.width > width || top + f.height > height) {
+			throw new CharacterImageError(`frame ${i + 1} lies outside the ${width}x${height} canvas`);
+		}
+		await yieldToEventLoop();
 		const data = await image.getFrameData(i);
 		delays.push(normalizeDelay(f.delay));
 		for (let y = 0; y < f.height; y++) {
 			for (let x = 0; x < f.width; x++) {
 				const s = (y * f.width + x) * 4;
-				const p = ((f.y + y) * width + f.x + x) * 4;
+				const p = ((top + y) * width + left + x) * 4;
 				const alpha = data[s + 3]!;
 				if (f.blend === false || alpha === 255) {
 					canvas[p] = data[s]!;
@@ -169,7 +191,7 @@ async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
 		}
 		frames.push(toSprite(canvas.slice(), width, height));
 		if (f.dispose) {
-			for (let y = 0; y < f.height; y++) canvas.fill(0, ((f.y + y) * width + f.x) * 4, ((f.y + y) * width + f.x + f.width) * 4);
+			for (let y = 0; y < f.height; y++) canvas.fill(0, ((top + y) * width + left) * 4, ((top + y) * width + left + f.width) * 4);
 		}
 	}
 	return { frames, delays };
@@ -180,8 +202,8 @@ export async function decodeImage(buf: Buffer): Promise<DecodedImage> {
 	const format = detectFormat(buf);
 	if (!format) throw new CharacterImageError("not a GIF, PNG or WebP image");
 	try {
-		if (format === "gif") return decodeGif(buf);
-		if (format === "png") return decodePng(buf);
+		if (format === "gif") return await decodeGif(buf);
+		if (format === "png") return await decodePng(buf);
 		return await decodeWebp(buf);
 	} catch (error) {
 		if (error instanceof CharacterImageError) throw error;

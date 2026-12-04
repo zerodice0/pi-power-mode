@@ -4,11 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import webpmux from "node-webpmux";
+import { CharacterController } from "../character-controller.ts";
 import { BUILTIN_NAMES, DOT_GRID, STATE_NAMES, builtinCharacter, customCharacter, dotMapFrame, loadDotMap } from "../character.ts";
 import { CharacterImageError, LIMITS, decodeImage, detectFormat, loadImageFile, normalizeDelay } from "../custom-image.ts";
 import { encodePng } from "../kitty.ts";
 import { characterLayout, placeSprite } from "../layout.ts";
-import { COLLAPSE_HOLD_MS, CharacterMachine, DOTMAP_TIMINGS, TYPING_HOLD_MS, frameAt } from "../motion.ts";
+import { COLLAPSE_HOLD_MS, CharacterMachine, DOTMAP_TIMINGS, TYPING_HOLD_MS, frameAt, stillIdlePose } from "../motion.ts";
 import { boxResize, fitWithin, paste, scaleNearest } from "../sprite.ts";
 
 const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
@@ -370,4 +372,116 @@ test("a lift raises the sprite but never above the image", () => {
 	const ground = placeSprite(layout, sprite48, 0, 10, 1, 80)!.y;
 	assert.equal(placeSprite(layout, sprite48, 6, 10, 1, 80)!.y, ground - 6);
 	assert.equal(placeSprite(layout, sprite48, 500, 10, 1, 80)!.y, 0);
+});
+
+// ---- animated WebP with partial frames ----
+
+type PartialFrame = { width: number; height: number; color: [number, number, number]; x: number; y: number; dispose?: boolean };
+
+/** An animated WebP assembled by hand. `x` and `y` are real pixel offsets (the file stores them halved). */
+async function buildWebp(canvas: number, frames: PartialFrame[]): Promise<Buffer> {
+	const { Image } = webpmux;
+	await Image.initLib();
+	const parts = [];
+	for (const f of frames) {
+		const rgba = Buffer.alloc(f.width * f.height * 4);
+		for (let i = 0; i < f.width * f.height; i++) rgba.set([...f.color, 255], i * 4);
+		const img = await Image.getEmptyImage();
+		await img.setImageData(rgba, { width: f.width, height: f.height, lossless: 9, exact: true });
+		parts.push({ img, x: f.x / 2, y: f.y / 2, delay: 100, blend: false, dispose: f.dispose ?? false });
+	}
+	return Image.save(null, { width: canvas, height: canvas, frames: parts });
+}
+
+const pixel = (frame: { width: number; rgba: Uint8Array }, x: number, y: number) => [...frame.rgba.subarray((y * frame.width + x) * 4, (y * frame.width + x) * 4 + 4)];
+
+test("an animated WebP with partial frames is composed at twice the offsets node-webpmux reports", async () => {
+	const red: [number, number, number] = [255, 0, 0];
+	const blue: [number, number, number] = [0, 0, 255];
+	const buf = await buildWebp(32, [
+		{ width: 32, height: 32, color: red, x: 0, y: 0 },
+		{ width: 8, height: 6, color: blue, x: 10, y: 6 },
+		{ width: 8, height: 6, color: blue, x: 16, y: 24, dispose: true },
+		{ width: 8, height: 6, color: blue, x: 0, y: 0 },
+	]);
+	const image = await decodeImage(buf);
+	assert.equal(image.frames.length, 4);
+	const [f0, f1, f2, f3] = image.frames as [typeof image.frames[0], typeof image.frames[0], typeof image.frames[0], typeof image.frames[0]];
+	assert.deepEqual(pixel(f0, 10, 6), [255, 0, 0, 255]);
+	// Frame 2 covers x 10..17 and y 6..11 exactly: one pixel outside stays red.
+	assert.deepEqual(pixel(f1, 10, 6), [0, 0, 255, 255]);
+	assert.deepEqual(pixel(f1, 17, 11), [0, 0, 255, 255]);
+	assert.deepEqual(pixel(f1, 9, 6), [255, 0, 0, 255]);
+	assert.deepEqual(pixel(f1, 18, 6), [255, 0, 0, 255]);
+	assert.deepEqual(pixel(f1, 10, 12), [255, 0, 0, 255]);
+	assert.deepEqual(pixel(f1, 5, 3), [255, 0, 0, 255]);
+	// Frame 3 sits at (16, 24) and is disposed to transparent afterwards.
+	assert.deepEqual(pixel(f2, 16, 24), [0, 0, 255, 255]);
+	assert.deepEqual(pixel(f2, 23, 29), [0, 0, 255, 255]);
+	assert.deepEqual(pixel(f2, 15, 24), [255, 0, 0, 255]);
+	assert.equal(pixel(f3, 16, 24)[3], 0);
+	assert.deepEqual(pixel(f3, 0, 0), [0, 0, 255, 255]);
+	assert.deepEqual(pixel(f3, 10, 6), [0, 0, 255, 255]);
+});
+
+test("an animated WebP whose frame lies outside the canvas is refused", async () => {
+	const buf = await buildWebp(32, [
+		{ width: 32, height: 32, color: [255, 0, 0], x: 0, y: 0 },
+		{ width: 8, height: 6, color: [0, 0, 255], x: 40, y: 0 },
+	]);
+	await assert.rejects(decodeImage(buf), /frame 2 lies outside the 32x32 canvas/);
+});
+
+test("an APNG with more frame control chunks than its header declares is refused", async () => {
+	const chunk = (type: string, data: Buffer) => {
+		const out = Buffer.alloc(12 + data.length);
+		out.writeUInt32BE(data.length, 0);
+		out.write(type, 4, "ascii");
+		data.copy(out, 8);
+		return out;
+	};
+	const ihdr = Buffer.alloc(13);
+	ihdr.writeUInt32BE(8, 0);
+	ihdr.writeUInt32BE(8, 4);
+	const actl = Buffer.alloc(8);
+	actl.writeUInt32BE(1, 0);
+	const parts = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("acTL", actl)];
+	for (let i = 0; i < LIMITS.frames + 1; i++) parts.push(chunk("fcTL", Buffer.alloc(26)));
+	parts.push(chunk("IDAT", Buffer.alloc(0)), chunk("IEND", Buffer.alloc(0)));
+	await assert.rejects(decodeImage(Buffer.concat(parts)), /too many frames/);
+});
+
+test("the total pixel limit is 16 million", () => {
+	assert.equal(LIMITS.totalPixels, 16_000_000);
+});
+
+// ---- still idle (fullscreen) and the controller's visibility ----
+
+test("stillIdlePose freezes only the idle pose", () => {
+	assert.deepEqual(stillIdlePose({ state: "idle", frame: 1, nextChangeAt: 500 }), { state: "idle", frame: 0, nextChangeAt: undefined });
+	const dance = { state: "dance" as const, frame: 2, nextChangeAt: 700 };
+	assert.deepEqual(stillIdlePose(dance), dance);
+});
+
+test("the controller asks for renders only for a character that was shown, and a still idle never does", () => {
+	let now = 1000;
+	const character = builtinCharacter("kidori");
+	const controller = new CharacterController(character, () => now);
+	let renders = 0;
+	const request = () => renders++;
+	controller.typed();
+	assert.equal(renders, 0, "nothing was shown yet, so typing asks for no render");
+	const dance = controller.peek(true);
+	assert.equal(dance.state, "dance");
+	controller.shown(dance, request);
+	controller.typed();
+	assert.equal(renders, 1);
+	controller.hidden();
+	controller.typed();
+	assert.equal(renders, 1, "a hidden character does not ask for renders");
+	now += TYPING_HOLD_MS + 100;
+	const idle = controller.peek(true);
+	assert.deepEqual([idle.state, idle.frame, idle.nextChangeAt], ["idle", 0, undefined]);
+	assert.equal(controller.peek(false).state, "idle");
+	controller.stop();
 });

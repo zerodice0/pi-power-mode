@@ -25,6 +25,11 @@ export type Pose = {
 	nextChangeAt: number | undefined;
 };
 
+/** The idle pose as one fixed frame; other poses are unchanged. */
+export function stillIdlePose(pose: Pose): Pose {
+	return pose.state === "idle" ? { state: "idle", frame: 0, nextChangeAt: undefined } : pose;
+}
+
 function total(clip: Clip): number {
 	return clip.delays.reduce((a, b) => a + b, 0);
 }
