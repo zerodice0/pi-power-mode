@@ -16,12 +16,12 @@ pi extension that replaces pi's input editor with `PowerEditor`, which spawns pa
 
 ## Rules
 
-- Never add `@earendil-works/*` to `dependencies` or install it into `node_modules`; pi supplies them. They are optional peers. The only runtime dependencies are the three pure-JS decoders (omggif, upng-js, node-webpmux); no native modules. They are CommonJS, so import their default export.
+- Never add `@earendil-works/*` to `dependencies` or install it into `node_modules`; pi supplies them. They are optional peers. The only runtime dependencies are the three image decoders (omggif, upng-js, node-webpmux); none is a native module (node-webpmux runs libwebp as WebAssembly). They are CommonJS, so import their default export. node-webpmux reports WebP frame offsets halved: the real pixel offset is twice the value.
 - Validate with `npm run check` (temporarily links pi's packages for `tsc`) and `npm test`.
 - Shake must keep text rows still: only the top border (row 0 of the editor's rows) and the bottom border (`1 + renderedVisibleLineCount`, with a scan for a `─` row as fallback) get the offset. Particle and dot positions are computed from the cursor in the finished frame, so every layout change has to happen before that scan in `render`.
 - With shake off the editor must get the full `width` and no margin.
 - Kitty dots go under the text (`z=-1`); the particle image must not span blank rows below the sky rows because pi's regular renderer treats them as reserved image rows.
-- Images share line 0, character first: pi's regular renderer reads only the first image of a line (id and `r=` rows), so the character's `r` (sky rows + 1) decides the reserved lines, and the particle image sends its own delete before each re-send. Its delete is also appended when the particles vanish. Fullscreen (alt-screen, pi's default `tuiMode`) deletes all placements and re-emits image lines whenever an image row changes.
+- Images share line 0, character first: pi's regular renderer reads only the first image of a line (id and `r=` rows), so the character's `r` (sky rows + 1) decides the reserved lines, and the particle image sends its own delete before each re-send. Its delete is also appended when the particles vanish. Fullscreen (alt-screen, pi's default `tuiMode`; `tui.mode === "fullscreen"`) deletes all placements and re-emits image lines whenever an image row changes, so the idle pose is one fixed frame there (`CharacterController.peek(stillIdle)`); dance, jump and collapse still repaint.
 - The character PNG covers the sky rows plus the editor's top border row; the sprite's feet reach half a cell into the border row so it stands on the line. Pixel sizes: grid 24 px, scale `2 * max(1, round(cellHeight / 18))`.
 - Events: `agent_settled` (not `turn_end`) ends a run; `turn_end` fires for every tool-calling turn. A run with an error ends in collapse, not in a jump.
 - Character trial runs need a model for the agent events. Drive them with a local fake OpenAI-compatible server (a 400 answer gives `turn_end` error) registered as a provider from a throw-away extension in a temporary directory, plus a logging extension that records `agent_start`, `turn_end` and `agent_settled`; read the image timeline from the raw PTY bytes (`a=T` sequences per image id).
@@ -37,14 +37,14 @@ Tools needed for the full rebuild: `python3`, Pillow (`pip install Pillow`, in a
 
 ## Dot-map to-do
 
-- bun: the collapse silhouette reads like a box.
-- jelly: it still faintly resembles another existing character; rethink the shape or colors.
+- bun: refine the collapse silhouette.
+- jelly: refine the expression and the silhouette.
 - The 16 px (`small`) versions are unused and rough (`check_dotmaps.py` warns about them); either improve them for a smaller layout or drop them from the generator.
 
 ## Known gaps
 
 - Fullscreen (alt-screen) pi, pi's default mode, with the kitty path is verified only by its emitted sequences in a headless terminal: the renderer there deletes all placements and re-emits every image line whenever an image row changes, so the 30 fps particle animation (which also re-sends the character) may flicker or be slow. Check it on a screen before relying on it; the fallback is `PI_POWERMODE_RENDER=char`.
-- Custom images are decoded on the main thread when the command runs or the session starts (a few hundred ms for a large animation); the limits keep that bounded.
+- Custom images are decoded on pi's main thread when the command runs or the session starts, with a yield to the event loop between frames. The decode time of the largest allowed file was not measured; the 16M-pixel total limit is a guess at keeping it to about a second.
 - Typing with shake on is not verified when the terminal is resized mid-animation.
 - It replaces the editor, so it cannot coexist with another extension that does.
 - The kitty path is verified only by its emitted sequences, not by pixels, outside a kitty-capable terminal.

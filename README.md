@@ -49,7 +49,7 @@ They are covered by the package's MIT license.
 
 | State | When | Frames |
 | --- | --- | --- |
-| idle | otherwise | 2 frames, 500 ms each |
+| idle | otherwise | 2 frames, 500 ms each (one fixed frame in fullscreen pi, see Limitations) |
 | dance | typing (until 600 ms after the last key), and from `agent_start` to `agent_settled` | 4 frames, 250 ms each |
 | jump | `agent_settled` of a run that was not aborted and had no error | 110/90/110/120 ms, once |
 | collapse | `turn_end` with `outcome: "error"` | 160 ms, 220 ms, then the last frame; held 2 s |
@@ -66,8 +66,8 @@ the character path the blank area stays one line.
 
 `/powermode character ~/pictures/dance.gif`
 
-- Formats: GIF, APNG, animated WebP, still PNG or WebP (detected from the file's bytes). Decoded in pure JavaScript.
-- Limits: 20 MB file, 120 frames, 4 million pixels per frame, 40 million pixels in total. Frame delays of
+- Formats: GIF, APNG, animated WebP, still PNG or WebP (detected from the file's bytes). No native modules: GIF and PNG are decoded in JavaScript, WebP through WebAssembly.
+- Limits: 20 MB file, 120 frames, 4 million pixels per frame, 16 million pixels in total. Frame delays of
   10 ms or less become 100 ms, and nothing plays faster than 40 ms.
 - The image is fitted into a 20 px (40 px on screen) square. Idle shows the first frame, dancing plays the
   animation (a still image bobs), a jump lifts the whole image and lowers it again, collapse flattens it.
@@ -88,6 +88,7 @@ blank row above the editor and the shake margin.
 
 - Power Mode replaces pi's input editor. It cannot be combined with another extension that replaces the editor (a vim mode, for example): whichever calls `setEditorComponent` last wins.
 - Not verified on screen: the kitty pixel path, especially in fullscreen (alt-screen) pi, which is pi's default mode. There pi deletes all image placements and redraws the images whenever an image row changes. The emitted sequences were checked in a headless terminal, but flicker, frame rate and the exact pixel position of the character and the dots were never seen in a kitty-capable terminal. If it flickers, set `PI_POWERMODE_RENDER=char`.
+- In fullscreen pi (its default mode) the idle character is one fixed frame, so an idle screen is not repainted. Dancing, jumping, collapsing and flying particles still repaint it with every animation frame.
 - While particles fly, the character's PNG is re-sent with every frame, like the particle PNG. Both are small.
 
 ## Environment
@@ -100,6 +101,7 @@ blank row above the editor and the shake margin.
 ## Development
 
 ```bash
+npm install     # the image decoders; a checkout run with -e does not get them from pi
 npm run check   # tsc against the installed pi's own packages
 npm test        # config, shake, dot maps, image decoding, motion and layout tests
 pi --no-session -ne -e /path/to/pi-power-mode
@@ -110,6 +112,17 @@ The dot maps in `characters/` are generated; see `characters/README.md` (Korean)
 
 `-ne` skips other extensions, so an older Power Mode installed elsewhere does not clash with this one.
 
+## Third-party software
+
+Installed as npm dependencies, not bundled in this repository:
+
+| Package | License | Used for |
+| --- | --- | --- |
+| [omggif](https://github.com/deanm/omggif) | MIT | GIF decoding |
+| [upng-js](https://github.com/photopea/UPNG.js) | MIT | APNG and PNG decoding |
+| [pako](https://github.com/nodeca/pako) (dependency of upng-js) | MIT AND Zlib | inflate |
+| [node-webpmux](https://github.com/ApeironTsuka/node-webpmux) | LGPL-3.0-or-later | WebP parsing; it runs libwebp as WebAssembly |
+
 ## License
 
-MIT
+MIT (this package). The dependencies above keep their own licenses.

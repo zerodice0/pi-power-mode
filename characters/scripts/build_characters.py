@@ -421,13 +421,13 @@ JELLY_PAL = dict(o='#2E1A5C', a='#A98BFF', b='#7C5CE0', c='#DCCBFF',
 
 CHARACTERS = [
     dict(name='kidori', fn=kidori, pal=KIDORI_PAL,
-         desc='키돌이: 원본 공용 캐릭터(갈색 키위새)의 도트 버전.'),
+         desc='키돌이: 갈색 키위새 캐릭터의 도트 버전.'),
     dict(name='bun', fn=bun, pal=BUN_PAL,
          desc='번: 귀가 길고 둥근 작은 토끼형 동물.'),
     dict(name='boxbot', fn=robot, pal=ROBOT_PAL,
          desc='박스봇: 안테나와 LED 얼굴 화면이 달린 네모난 로봇.'),
     dict(name='jelly', fn=jelly, pal=JELLY_PAL,
-         desc='젤리: 키돌이와 같은 가는 두 눈에 촉수 세 가닥으로 서는 추상적인 보라색 해파리 정령.'),
+         desc='젤리: 가는 두 눈에 촉수 세 가닥으로 서는 추상적인 보라색 해파리 정령.'),
 ]
 
 
