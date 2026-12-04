@@ -41,7 +41,9 @@ function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
 // Particles may cover blank cells and the editor border, but never typed text.
 function isFreeCell(line: string, col: number): boolean {
 	const cell = stripTerminalSequences(sliceByColumn(line, col, 1));
-	if (cell === "" || cell === " ") return true;
+	// Slicing at the right half of a two-column character (Hangul, CJK, emoji) returns "", but the cell is taken.
+	if (cell === "") return col >= visibleWidth(line);
+	if (cell === " ") return true;
 	const code = cell.codePointAt(0)!;
 	return code >= 0x2500 && code <= 0x257f;
 }
@@ -69,6 +71,8 @@ export class PowerEditor extends CustomEditor {
 	// Cursor cell in the last rendered frame, in frame coordinates (row 0 is the first sky row).
 	private cursorRow = -1;
 	private cursorCol = -1;
+	// Columns the cursor character covers: 2 on a two-column character.
+	private cursorWidth = 1;
 	// Keystrokes whose particles spawn on the next render, once the new cursor position is known.
 	private pendingBursts = 0;
 	// Timer frames since the last render. A timer that keeps running without renders belongs to an editor that is
@@ -171,12 +175,16 @@ export class PowerEditor extends CustomEditor {
 		this.tui.requestRender();
 	}
 
+	private isCursorCell(row: number, col: number): boolean {
+		return row === this.cursorRow && col >= this.cursorCol && col < this.cursorCol + this.cursorWidth;
+	}
+
 	private drawGlyphs(frame: string[], width: number): void {
 		for (const p of this.particles) {
 			const row = Math.round(p.y);
 			const col = Math.round(p.x);
 			if (row < 0 || row >= frame.length || col < 0 || col >= width) continue;
-			if (row === this.cursorRow && col === this.cursorCol) continue;
+			if (this.isCursorCell(row, col)) continue;
 			if (!isFreeCell(frame[row]!, col)) continue;
 			const fade = 0.35 + 0.65 * (p.life / p.maxLife);
 			const [r, g, b] = p.rgb.map((c) => Math.round(c * fade));
@@ -198,7 +206,7 @@ export class PowerEditor extends CustomEditor {
 		const dots: Dot[] = [];
 		const blocked = new Map<number, boolean>();
 		const isBlocked = (row: number, col: number): boolean => {
-			if (row === this.cursorRow && col === this.cursorCol) return true;
+			if (this.isCursorCell(row, col)) return true;
 			if (KITTY_Z < 0) return false;
 			const key = row * 100000 + col;
 			let v = blocked.get(key);
@@ -291,6 +299,7 @@ export class PowerEditor extends CustomEditor {
 			if (idx >= 0) {
 				this.cursorRow = row;
 				this.cursorCol = visibleWidth(frame[row]!.slice(0, idx));
+				this.cursorWidth = Math.max(1, visibleWidth(stripTerminalSequences(sliceByColumn(frame[row]!, this.cursorCol, 1))));
 				break;
 			}
 		}
