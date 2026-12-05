@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.3] - 2026-12-05
 
 - The character is drawn at half its former size without changing the dot art. On a 9x18 px terminal cell,
   the built-in sprite is 24 px tall and uses one blank line above the input box instead of three.
