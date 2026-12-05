@@ -158,15 +158,13 @@ OUTPUT_LINES = ['● assistant: patched src/index.ts and added a test',
 
 
 def mockup(chars, theme='dark', busy=False, name='mockup-terminal.png'):
-    """Terminal look-alike: 9x18 px cells shown at 3x, sprite drawn at 2x its
-    native size (kitty path: 24px canvas -> 48px, about 2.7 text lines).
-    busy=True shows the extension layout: conversation output on top, then
-    blank lines reserved for the sprite, then the input box (pushed down), so
-    the sprite never covers output text and stands on the input border."""
+    """Mock up the default kitty layout: 9x18 px cells and a 24 px sprite,
+    both shown at 3x. With busy=True, one blank row separates the output
+    from the input box, and the sprite stands on the input border."""
     T = THEMES[theme]
     M = 3
     cw, chh = 9 * M, 18 * M
-    reserve = 3  # blank lines the extension adds above the input box: ceil(48px / 18px)
+    reserve = 1  # blank row above the input box on 9x18 px cells
     cols = 34
     rows = len(OUTPUT_LINES) + reserve + 3 if busy else 8
     f = font(MENLO, int(cw / 0.602))
@@ -184,7 +182,7 @@ def mockup(chars, theme='dark', busy=False, name='mockup-terminal.png'):
         d.text((0, top_line * chh), '─' * cols, font=f, fill=T['border'])
         d.text((0, (top_line + 1) * chh), '> ' + texts[idx] + '▌', font=f, fill=T['fg'])
         d.text((0, (top_line + 2) * chh), '─' * cols, font=f, fill=T['border'])
-        spr = frame_image(ch['states']['dance'][(0, 2, 0, 2)[idx]], ch['palette'], 2 * M)
+        spr = frame_image(ch['states']['dance'][(0, 2, 0, 2)[idx]], ch['palette'], M)
         # stand on the last typed char: cell index = 2 + len(text) - 1
         cell = 2 + len(texts[idx]) - 1
         cx = cell * cw + cw // 2

@@ -15,24 +15,34 @@ import { boxResize, fitWithin, paste, scaleNearest } from "../sprite.ts";
 
 const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
 const tmp = () => mkdtempSync(join(tmpdir(), "pm-char-"));
+const STANDARD_CELL = { widthPx: 9, heightPx: 18 };
+const HIDPI_CELL = { widthPx: 18, heightPx: 36 };
 
 // ---- dot maps ----
 
-test("the four built-in characters load with 24 px frames and the expected frame counts", () => {
+test("every frame of all four built-in characters fits at both standard and HiDPI sizes", () => {
 	assert.deepEqual([...BUILTIN_NAMES], ["kidori", "bun", "boxbot", "jelly"]);
 	for (const name of BUILTIN_NAMES) {
 		const character = builtinCharacter(name);
 		assert.equal(character.name, name);
 		assert.equal(character.custom, false);
-		for (const state of STATE_NAMES) {
-			for (let frame = 0; frame < DOTMAP_TIMINGS[state].delays.length; frame++) {
-				const { sprite, lift } = character.render({ state, frame }, 2);
-				assert.equal(sprite.width, DOT_GRID * 2);
-				assert.equal(sprite.height, DOT_GRID * 2);
-				assert.equal(lift, 0);
-				assert.ok(sprite.rgba.some((v, i) => i % 4 === 3 && v === 255), `${name} ${state}[${frame}] has pixels`);
-				// Nothing touches the top row: jumps keep their headroom inside the grid.
-				assert.ok(sprite.rgba.subarray(0, sprite.width * 4).every((v, i) => i % 4 !== 3 || v === 0), `${name} ${state}[${frame}] top row empty`);
+		for (const cell of [STANDARD_CELL, HIDPI_CELL]) {
+			const layout = characterLayout(cell);
+			for (const state of STATE_NAMES) {
+				for (let frame = 0; frame < DOTMAP_TIMINGS[state].delays.length; frame++) {
+					const { sprite, lift } = character.render({ state, frame }, layout.scale);
+					const label = `${name} ${state}[${frame}] at ${layout.scale}x`;
+					assert.equal(sprite.width, DOT_GRID * layout.scale, label);
+					assert.equal(sprite.height, DOT_GRID * layout.scale, label);
+					assert.equal(lift, 0, label);
+					assert.ok(sprite.rgba.some((v, i) => i % 4 === 3 && v === 255), `${label} has pixels`);
+					// Nothing touches the top row: jumps keep their headroom inside the grid.
+					assert.ok(sprite.rgba.subarray(0, sprite.width * 4).every((v, i) => i % 4 !== 3 || v === 0), `${label} top row empty`);
+					const p = placeSprite(layout, sprite, lift, 10, 1, 80)!;
+					assert.ok(p.x >= 0 && p.x + sprite.width <= p.imageWidth, label);
+					assert.ok(p.y >= 0 && p.y + sprite.height <= layout.imageHeight, label);
+					assert.equal(p.y + sprite.height, layout.skyRows * layout.cellH + layout.footOverlap, label);
+				}
 			}
 		}
 	}
@@ -199,15 +209,14 @@ test("a custom character plays the animation when dancing and shows the first fr
 	const character = customCharacter("anim", image);
 	assert.equal(character.custom, true);
 	assert.deepEqual(character.timings.dance.delays, image.delays);
-	const first = character.render({ state: "idle", frame: 0 }, 2);
-	assert.equal(first.sprite.width <= CHARACTER_FIT(2), true);
+	const { scale } = characterLayout(STANDARD_CELL);
+	const first = character.render({ state: "idle", frame: 0 }, scale);
+	assert.ok(first.sprite.width <= 20);
 	assert.equal(first.lift, 0);
-	const a = character.render({ state: "dance", frame: 0 }, 2).sprite;
-	const b = character.render({ state: "dance", frame: 1 }, 2).sprite;
+	const a = character.render({ state: "dance", frame: 0 }, scale).sprite;
+	const b = character.render({ state: "dance", frame: 1 }, scale).sprite;
 	assert.notDeepEqual([...a.rgba], [...b.rgba]);
 });
-
-const CHARACTER_FIT = (scale: number) => 20 * scale;
 
 test("custom character: jump lifts and returns, collapse flattens and holds, a still image bobs when dancing", () => {
 	const still = { frames: [{ width: 4, height: 4, rgba: new Uint8Array(64).fill(255) }], delays: [100] };
@@ -223,6 +232,28 @@ test("custom character: jump lifts and returns, collapse flattens and holds, a s
 	assert.equal(character.render({ state: "dance", frame: 0 }, 2).lift, 0);
 	assert.ok(character.render({ state: "dance", frame: 1 }, 2).lift > 0);
 	assert.equal(character.timings.idle.delays[0], Number.POSITIVE_INFINITY);
+});
+
+test("a full-height custom character fits every pose without clamping its lift", () => {
+	const still = { frames: [{ width: 4, height: 4, rgba: new Uint8Array(64).fill(255) }], delays: [100] };
+	const character = customCharacter("still", still);
+	for (const cell of [STANDARD_CELL, HIDPI_CELL]) {
+		const layout = characterLayout(cell);
+		const ground = layout.skyRows * layout.cellH + layout.footOverlap;
+		const peak = character.render({ state: "jump", frame: 1 }, layout.scale);
+		assert.equal(peak.sprite.height, 20 * layout.scale);
+		assert.equal(peak.lift, 4 * layout.scale);
+		for (const state of STATE_NAMES) {
+			for (let frame = 0; frame < character.timings[state].delays.length; frame++) {
+				const { sprite, lift } = character.render({ state, frame }, layout.scale);
+				const p = placeSprite(layout, sprite, lift, 10, 1, 80)!;
+				const label = `${state}[${frame}] at ${layout.scale}x`;
+				assert.equal(p.y, Math.round(ground - sprite.height - lift), label);
+				assert.ok(p.y >= 0 && p.y + sprite.height <= layout.imageHeight, label);
+				assert.ok(p.x >= 0 && p.x + sprite.width <= p.imageWidth, label);
+			}
+		}
+	}
 });
 
 // ---- state transitions ----
@@ -327,51 +358,50 @@ test("switching character resets one-shot animations", () => {
 
 // ---- layout ----
 
-test("line count follows the cell height: 18 px cells need three blank lines, the image one more", () => {
-	const l = characterLayout({ widthPx: 9, heightPx: 18 });
-	assert.deepEqual([l.scale, l.skyRows, l.imageRows, l.imageHeight, l.footOverlap], [2, 3, 4, 72, 9]);
-	// Taller cells need fewer lines; HiDPI cells scale the sprite instead of adding lines.
-	assert.equal(characterLayout({ widthPx: 12, heightPx: 24 }).skyRows, 2);
-	const hidpi = characterLayout({ widthPx: 18, heightPx: 36 });
-	assert.deepEqual([hidpi.scale, hidpi.skyRows], [4, 3]);
-	// Small cells need more.
-	assert.equal(characterLayout({ widthPx: 7, heightPx: 14 }).skyRows, 3);
-	assert.equal(characterLayout({ widthPx: 5, heightPx: 10 }).skyRows >= 4, true);
+test("standard and HiDPI cells need one blank line, and the image includes the border row", () => {
+	const l = characterLayout(STANDARD_CELL);
+	assert.deepEqual([l.scale, l.skyRows, l.imageRows, l.imageHeight, l.footOverlap], [1, 1, 2, 36, 9]);
+	const hidpi = characterLayout(HIDPI_CELL);
+	assert.deepEqual([hidpi.scale, hidpi.skyRows, hidpi.imageRows, hidpi.imageHeight, hidpi.footOverlap], [2, 1, 2, 72, 18]);
+	assert.equal(characterLayout({ widthPx: 12, heightPx: 24 }).skyRows, 1);
+	// Small cells still need more room at the minimum scale.
+	assert.equal(characterLayout({ widthPx: 7, heightPx: 14 }).skyRows, 2);
+	assert.equal(characterLayout({ widthPx: 5, heightPx: 10 }).skyRows, 2);
 	assert.ok(characterLayout({ widthPx: 0, heightPx: 0 }).skyRows >= 1);
 });
 
-const sprite48 = { width: 48, height: 48, rgba: new Uint8Array(48 * 48 * 4) };
+const sprite24 = { width: 24, height: 24, rgba: new Uint8Array(24 * 24 * 4) };
 
 test("the character is centred over the cursor cell", () => {
-	const layout = characterLayout({ widthPx: 9, heightPx: 18 });
-	const p = placeSprite(layout, sprite48, 0, 20, 1, 80)!;
-	// Sprite centre = image left + x + 24 px = centre of column 20.
-	assert.equal(p.col * 9 + p.x + 24, Math.round(20.5 * 9));
+	const layout = characterLayout(STANDARD_CELL);
+	const p = placeSprite(layout, sprite24, 0, 20, 1, 80)!;
+	// Sprite centre = image left + x + 12 px = centre of column 20.
+	assert.equal(p.col * 9 + p.x + 12, Math.round(20.5 * 9));
 	assert.equal(p.imageWidth, p.cols * 9);
-	assert.ok(p.x >= 0 && p.x + 48 <= p.imageWidth);
-	// Feet sit on the middle of the border row: three blank rows plus half a cell.
-	assert.equal(p.y + 48, 3 * 18 + 9);
+	assert.ok(p.x >= 0 && p.x + 24 <= p.imageWidth);
+	// Feet sit on the middle of the border row: one blank row plus half a cell.
+	assert.equal(p.y + 24, 18 + 9);
 	// A two-column character moves the centre by half a cell.
-	const wide = placeSprite(layout, sprite48, 0, 20, 2, 80)!;
+	const wide = placeSprite(layout, sprite24, 0, 20, 2, 80)!;
 	assert.ok([4, 5].includes(wide.col * 9 + wide.x - (p.col * 9 + p.x)));
 });
 
 test("the character stays inside the screen at both edges", () => {
-	const layout = characterLayout({ widthPx: 9, heightPx: 18 });
-	const left = placeSprite(layout, sprite48, 0, 0, 1, 80)!;
+	const layout = characterLayout(STANDARD_CELL);
+	const left = placeSprite(layout, sprite24, 0, 0, 1, 80)!;
 	assert.deepEqual([left.col, left.x], [0, 0]);
-	const right = placeSprite(layout, sprite48, 0, 79, 1, 80)!;
-	assert.equal(right.col * 9 + right.x + 48, 80 * 9);
+	const right = placeSprite(layout, sprite24, 0, 79, 1, 80)!;
+	assert.equal(right.col * 9 + right.x + 24, 80 * 9);
 	assert.ok(right.col + right.cols <= 80);
 	// Nowhere to put it on a screen narrower than the sprite.
-	assert.equal(placeSprite(layout, sprite48, 0, 2, 1, 5), undefined);
+	assert.equal(placeSprite(layout, sprite24, 0, 1, 1, 2), undefined);
 });
 
 test("a lift raises the sprite but never above the image", () => {
-	const layout = characterLayout({ widthPx: 9, heightPx: 18 });
-	const ground = placeSprite(layout, sprite48, 0, 10, 1, 80)!.y;
-	assert.equal(placeSprite(layout, sprite48, 6, 10, 1, 80)!.y, ground - 6);
-	assert.equal(placeSprite(layout, sprite48, 500, 10, 1, 80)!.y, 0);
+	const layout = characterLayout(STANDARD_CELL);
+	const ground = placeSprite(layout, sprite24, 0, 10, 1, 80)!.y;
+	assert.equal(placeSprite(layout, sprite24, 2, 10, 1, 80)!.y, ground - 2);
+	assert.equal(placeSprite(layout, sprite24, 500, 10, 1, 80)!.y, 0);
 });
 
 // ---- animated WebP with partial frames ----

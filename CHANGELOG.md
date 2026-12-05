@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+- The character is drawn at half its former size without changing the dot art. On a 9x18 px terminal cell,
+  the built-in sprite is 24 px tall and uses one blank line above the input box instead of three.
+
 ## [0.2.2] - 2026-12-05
 
 - kidori wears a plain red scarf, knotted on the viewer's right, in every pose. Its three head feathers join the head with rounder edges and the beak ends bluntly; body, colours, poses and timing are unchanged.

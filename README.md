@@ -44,7 +44,8 @@ State is saved in `power-mode.json` in pi's agent directory (`~/.pi/agent` by de
 
 ## Characters
 
-The four built-in characters are 24 px dot maps drawn at 2x (48 px) and are the repository author's own originals:
+The four built-in characters are 24 px dot maps drawn at 1x on 9x18 px cells and 2x on 18x36 px cells.
+They are the repository author's own originals:
 `kidori` is the author's character (a brown kiwi bird); `bun`, `boxbot` and `jelly` were made for this package.
 They are covered by the package's MIT license.
 
@@ -58,10 +59,9 @@ They are covered by the package's MIT license.
 `turn_end` also fires for every tool-calling turn, so the jump waits for `agent_settled`, which is pi's final
 end-of-run event. An aborted run (Escape) goes straight to idle.
 
-The character takes the blank line above the editor and extends it to the character's height (3 lines for a
-9x18 px cell; fewer for taller cells, the sprite is scaled up on HiDPI cells). It stands on the editor's top
-border line, centred over the cursor column, and is kept inside the screen. With the character off, hidden or on
-the character path the blank area stays one line.
+The character uses one blank line above the editor on both 9x18 and 18x36 px cells. Other cell sizes may
+need more room. It stands on the editor's top border line, centred over the cursor column, and is kept
+inside the screen. When the character is not shown, the blank area stays one line.
 
 ### Your own image
 
@@ -70,8 +70,9 @@ the character path the blank area stays one line.
 - Formats: GIF, APNG, animated WebP, still PNG or WebP (detected from the file's bytes). No native modules: GIF and PNG are decoded in JavaScript, WebP through WebAssembly.
 - Limits: 20 MB file, 120 frames, 4 million pixels per frame, 16 million pixels in total. Frame delays of
   10 ms or less become 100 ms, and nothing plays faster than 40 ms.
-- The image is fitted into a 20 px (40 px on screen) square. Idle shows the first frame, dancing plays the
-  animation (a still image bobs), a jump lifts the whole image and lowers it again, collapse flattens it.
+- The image is fitted into a 20 px square on 9x18 px cells (40 px on 18x36 px cells). Idle shows the first
+  frame, dancing plays the animation (a still image bobs), a jump lifts the whole image and lowers it
+  again, and collapse flattens it.
 - If the file cannot be read or is over a limit, a warning appears and the default character is used instead.
 - Only use images you have the rights to. The package does not check where your image comes from.
 

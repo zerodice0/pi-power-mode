@@ -17,8 +17,7 @@ import { type CharacterLayout, characterLayout, placeSprite } from "./layout.ts"
 import { SHAKE_MARGIN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
 import { paste } from "./sprite.ts";
 
-// Blank row above the editor so particles have somewhere to fly into. With a character showing, the blank space
-// grows to the character's height.
+// Blank row above the editor so particles have somewhere to fly into. The character layout may reserve more.
 const SKY_ROWS = 1;
 // Encoded character images kept per editor (poses times positions).
 const CHARACTER_CACHE_SIZE = 64;
@@ -111,7 +110,7 @@ export class PowerEditor extends CustomEditor {
 	private characterShown = false;
 	private characterImages = new Map<string, string>();
 	private characterGeneration = -1;
-	// Blank lines above the editor in the last render (SKY_ROWS, or the character's height).
+	// Blank lines above the editor in the last render (the character layout's skyRows, or SKY_ROWS).
 	private skyRows = SKY_ROWS;
 	// Shake: border offsets still to show (one per frame) and the offset of the current frame.
 	private shakeQueue: number[] = [];

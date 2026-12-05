@@ -3,13 +3,13 @@ import type { Sprite } from "./sprite.ts";
 
 export type CellSize = { widthPx: number; heightPx: number };
 
-/** Dot sizes elsewhere are written for an 18 px tall cell. */
+/** Cell height for drawing the character grid at its native size. */
 const REFERENCE_CELL_HEIGHT = 18;
 
 export type CharacterLayout = {
 	cellW: number;
 	cellH: number;
-	/** Screen pixels per grid pixel: 2 on a normal cell (the 24 px grid becomes 48 px), more on HiDPI cells. */
+	/** Screen pixels per grid pixel: 1 on an 18 px tall cell, more on taller cells. */
 	scale: number;
 	/** Blank lines above the editor that the character stands in. */
 	skyRows: number;
@@ -23,7 +23,7 @@ export type CharacterLayout = {
 export function characterLayout(cell: CellSize): CharacterLayout {
 	const cellW = Math.max(1, Math.round(cell.widthPx));
 	const cellH = Math.max(1, Math.round(cell.heightPx));
-	const scale = 2 * Math.max(1, Math.round(cellH / REFERENCE_CELL_HEIGHT));
+	const scale = Math.max(1, Math.round(cellH / REFERENCE_CELL_HEIGHT));
 	const footOverlap = Math.floor(cellH / 2);
 	const skyRows = Math.max(1, Math.ceil((DOT_GRID * scale - footOverlap) / cellH));
 	return { cellW, cellH, scale, skyRows, imageRows: skyRows + 1, imageHeight: (skyRows + 1) * cellH, footOverlap };
