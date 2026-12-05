@@ -4,6 +4,8 @@
 
 - The character is drawn at half its former size without changing the dot art. On a 9x18 px terminal cell,
   the built-in sprite is 24 px tall and uses one blank line above the input box instead of three.
+- Custom image characters shrink the same way: they are fitted into 20 px instead of 40 px on a 9x18 px cell.
+- With the character shown, particles have one blank line to fly into instead of three.
 
 ## [0.2.2] - 2026-12-05
 
