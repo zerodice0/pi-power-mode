@@ -234,7 +234,8 @@ export class PowerEditor extends CustomEditor {
 		const step = this.frameMs / FRAME_MS;
 		for (const p of this.particles) {
 			p.x += p.vx * step;
-			p.y += p.vy * step;
+			// Plus the gravity the skipped 33 ms steps would have added, so the arc matches the 33 ms one exactly.
+			p.y += p.vy * step + (GRAVITY * step * (step - 1)) / 2;
 			p.vy += GRAVITY * step;
 			p.life -= step;
 		}
