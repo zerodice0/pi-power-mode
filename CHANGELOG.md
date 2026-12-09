@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.4] - 2026-12-09
 
 - Inside herdr (`TERM_PROGRAM=herdr`) particles update every 50 ms instead of 33 ms. herdr sends every particle
   frame to its remote clients as uncompressed pixels, so this cuts that traffic by about a third. Particles keep
