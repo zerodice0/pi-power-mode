@@ -22,6 +22,9 @@ const SKY_ROWS = 1;
 // Encoded character images kept per editor (poses times positions).
 const CHARACTER_CACHE_SIZE = 64;
 const FRAME_MS = 33;
+// Inside herdr every particle frame becomes a full RGBA surface update for herdr's remote clients (phones over
+// the network), so particles tick less often there. Motion is scaled by the step, so they fly the same way.
+const HERDR_FRAME_MS = 50;
 const MAX_PARTICLES = 80;
 // Timer frames without an editor render before waiting bursts are dropped, on both paths.
 const MAX_FRAMES_WITHOUT_RENDER = 6;
@@ -73,6 +76,10 @@ function isFreeCell(line: string, col: number): boolean {
 
 // ---- Kitty pixel path ----
 
+function frameMs(): number {
+	return process.env.TERM_PROGRAM === "herdr" ? HERDR_FRAME_MS : FRAME_MS;
+}
+
 function useKitty(): boolean {
 	const forced = process.env.PI_POWERMODE_RENDER;
 	if (forced === "char") return false;
@@ -105,6 +112,8 @@ export class PowerEditor extends CustomEditor {
 	private imageId = allocateImageId();
 	private imageShown = false;
 	private dotsSentThisFrame = false;
+	// Interval of the running particle timer.
+	private frameMs = FRAME_MS;
 	// The character has its own image id, so particles and character never replace each other.
 	private characterImageId = allocateImageId();
 	private characterShown = false;
@@ -172,7 +181,8 @@ export class PowerEditor extends CustomEditor {
 	private start(): void {
 		if (this.timer) return;
 		this.dotsSentThisFrame = false;
-		this.timer = setInterval(() => this.tick(), FRAME_MS);
+		this.frameMs = frameMs();
+		this.timer = setInterval(() => this.tick(), this.frameMs);
 	}
 
 	stop(): void {
@@ -220,11 +230,13 @@ export class PowerEditor extends CustomEditor {
 		}
 		if ((!kitty || this.pendingBursts > 0) && ++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) this.pendingBursts = 0;
 		this.dotsSentThisFrame = false;
+		// Velocities, gravity and life are per 33 ms step; a slower timer takes proportionally larger steps.
+		const step = this.frameMs / FRAME_MS;
 		for (const p of this.particles) {
-			p.x += p.vx;
-			p.y += p.vy;
-			p.vy += GRAVITY;
-			p.life--;
+			p.x += p.vx * step;
+			p.y += p.vy * step;
+			p.vy += GRAVITY * step;
+			p.life -= step;
 		}
 		this.particles = this.particles.filter((p) => p.life > 0);
 		const previousShakeOffset = this.shakeOffset;

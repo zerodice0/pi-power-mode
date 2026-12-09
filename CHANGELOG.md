@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- Inside herdr (`TERM_PROGRAM=herdr`) particles update every 50 ms instead of 33 ms. herdr sends every particle
+  frame to its remote clients as uncompressed pixels, so this cuts that traffic by about a third. Particles keep
+  the same speed, arc and lifetime; the shake of the borders lasts a little longer.
+
 ## [0.2.3] - 2026-12-05
 
 - The character is drawn at half its former size without changing the dot art. On a 9x18 px terminal cell,
