@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { MAX_FILE_BYTES } from "./bounded-file.ts";
 
@@ -46,7 +46,8 @@ function readConfigFile(path: string): { raw: unknown; mode: number } {
 		}
 		if (used !== info.size) throw new Error("the config changed while it was being read");
 		try {
-			return { raw: JSON.parse(bytes.toString("utf8", 0, used)), mode: info.mode & 0o777 };
+			const text = bytes.toString("utf8", 0, used).replace(/^\uFEFF/, "");
+			return { raw: JSON.parse(text), mode: info.mode & 0o777 };
 		} catch {
 			throw new Error("invalid JSON; fix or remove the file");
 		}
@@ -78,6 +79,9 @@ function saveTarget(path: string): { target: string; mode?: number } {
 	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
 		throw new Error("expected a JSON object; fix or remove the file");
 	}
+	// A rename needs permission on the directory, not the file. Respect a read-only config as well.
+	if ((mode & 0o222) === 0) throw new Error("the config is read-only");
+	accessSync(target, constants.W_OK);
 	return { target, mode };
 }
 

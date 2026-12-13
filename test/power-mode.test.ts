@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -120,6 +120,37 @@ test("saveConfig keeps the old file whole and reports the error when it cannot w
 	mkdirSync(join(asDir, "child"), { recursive: true });
 	assert.equal(saveConfig({ enabled: true, shake: true, character: "bun" }, asDir).ok, false);
 	assert.deepEqual(readdirSync(dir).sort(), ["as-dir", "power-mode.json"]);
+});
+
+test("a read-only config can be loaded but not replaced, including through a symlink", () => {
+	const dir = mkdtempSync(join(saveRoot, "readonly-"));
+	const file = join(dir, "real.json");
+	const link = join(dir, "link.json");
+	const body = '{"character":"jelly"}';
+	writeFileSync(file, body);
+	symlinkSync(file, link);
+	chmodSync(file, 0o400);
+	try {
+		for (const path of [file, link]) {
+			assert.equal(loadConfig(path).character, "jelly");
+			assert.equal(saveConfig(parseConfig({}), path).ok, false);
+			assert.equal(readFileSync(file, "utf8"), body);
+		}
+		assert.ok(lstatSync(link).isSymbolicLink());
+		assert.deepEqual(readdirSync(dir).sort(), ["link.json", "real.json"]);
+	} finally {
+		chmodSync(file, 0o600);
+	}
+});
+
+test("a UTF-8 BOM does not prevent loading or saving a valid config", () => {
+	const file = join(saveRoot, "bom.json");
+	writeFileSync(file, '\uFEFF{"enabled":false}');
+	const original = loadConfig(file);
+	assert.equal(original.enabled, false);
+	const updated = { ...original, shake: true };
+	assert.deepEqual(saveConfig(updated, file), { ok: true });
+	assert.deepEqual(loadConfig(file), updated);
 });
 
 test("saveConfig writes through a symlinked config file", () => {

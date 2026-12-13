@@ -43,7 +43,8 @@ State is saved in `power-mode.json` in pi's agent directory (`~/.pi/agent` by de
 `enabled: true`, `shake: false`, `character: "kidori"`.
 
 If the config file is unreadable, exceeds 20 MiB, or does not contain a JSON object, Power Mode uses the
-defaults without overwriting the file. Commands still take effect in the current session. A `not saved` warning means you
+defaults without overwriting the file. A read-only config still loads, but Power Mode will not replace it.
+Saving requires write access to both the file and its directory. Commands still take effect in the current session. A `not saved` warning means you
 need to fix the file or its permissions and run the command again to save the change.
 
 ## Characters
