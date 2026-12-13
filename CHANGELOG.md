@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.5] - 2026-12-13
+
+- Custom images now have stricter checks on file size, frame counts, frame bounds and PNG decompression before large allocations. Switching characters or ending a session stops pending image work at the next cancellation point.
+- GIF and WebP compositing use fewer copies, PNG filters run faster, and Kitty particles draw directly into PNG scanlines. Invalid terminal cell sizes and oversized particle images no longer trigger large allocations.
+- Settings are saved atomically. Power Mode accepts UTF-8 JSON with a BOM and leaves invalid, read-only or oversized files untouched. If saving fails, the change still applies to the current session and a warning explains why it was not saved.
+- Notifications strip terminal control sequences from file names and errors.
+
 ## [0.2.4] - 2026-12-09
 
 - Inside herdr (`TERM_PROGRAM=herdr`) particles update every 50 ms instead of 33 ms. herdr sends every particle
