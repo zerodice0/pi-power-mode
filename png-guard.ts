@@ -265,13 +265,17 @@ function plainRows(raw: Uint8Array, width: number, height: number, bits: number,
  * Inflates `data` into a buffer of exactly `size` bytes. Stops as soon as the output would pass `size`, so a
  * decompression bomb never gets more than that, and takes the data in one pass without a second copy.
  */
-async function inflateExact(data: Uint8Array, size: number, label: string): Promise<Buffer> {
+async function inflateExact(data: Uint8Array, size: number, label: string, signal?: AbortSignal): Promise<Buffer> {
 	const out = Buffer.allocUnsafe(size);
 	let filled = 0;
 	const stream = createInflate();
 	stream.end(data);
 	try {
 		for await (const part of stream as AsyncIterable<Buffer>) {
+			if (signal?.aborted) {
+				stream.destroy();
+				signal.throwIfAborted();
+			}
 			if (filled + part.length > size) {
 				stream.destroy();
 				throw new PngError(`the data of ${label} inflates to more than the ${size} bytes its size allows`);
@@ -280,7 +284,7 @@ async function inflateExact(data: Uint8Array, size: number, label: string): Prom
 			filled += part.length;
 		}
 	} catch (error) {
-		if (error instanceof PngError) throw error;
+		if (error instanceof PngError || signal?.aborted) throw error;
 		throw new PngError(`the data of ${label} is corrupt`);
 	}
 	if (filled !== size) throw new PngError(`the data of ${label} is ${filled} bytes, expected ${size}`);
@@ -302,7 +306,8 @@ type Control = { x: number; y: number; width: number; height: number; delay: num
  * the whole canvas; when the default image is a separate poster (fcTL after IDAT), the first frame comes from its
  * fdAT chunks and may be any rectangle: it is then drawn onto a transparent canvas.
  */
-export async function readPng(buf: Uint8Array, check: PngCheck, maxFrames = 1000): Promise<PngImage> {
+export async function readPng(buf: Uint8Array, check: PngCheck, maxFrames = 1000, signal?: AbortSignal): Promise<PngImage> {
+	signal?.throwIfAborted();
 	if (buf.length < 8 || SIGNATURE.some((byte, i) => buf[i] !== byte)) throw new PngError("the PNG signature is wrong");
 	let header: Header | undefined;
 	let palette: Uint8Array | undefined;
@@ -413,11 +418,12 @@ export async function readPng(buf: Uint8Array, check: PngCheck, maxFrames = 1000
 
 	const streams = animated ? controls.map((c) => ({ rect: c, stream: c.stream })) : [{ rect: undefined, stream: idat }];
 	for (let i = 0; i < streams.length; i++) {
+		signal?.throwIfAborted();
 		const { rect, stream } = streams[i]!;
 		const fw = rect?.width ?? width;
 		const fh = rect?.height ?? height;
 		const compressed = store ? store.subarray(stream.start, stream.end) : Buffer.alloc(0);
-		const raw = await inflateExact(compressed, rawSize(fw, fh, bits, interlace), animated ? `frame ${i + 1}` : "the image");
+		const raw = await inflateExact(compressed, rawSize(fw, fh, bits, interlace), animated ? `frame ${i + 1}` : "the image", signal);
 		image.frames.push({
 			rect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : full,
 			delay: rect?.delay ?? 0,

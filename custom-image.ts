@@ -78,7 +78,7 @@ function snapshotSprite(canvas: Uint8Array, width: number, height: number): Spri
 	return limitSizeCopy({ width, height, rgba: canvas }, KEEP_SIDE);
 }
 
-async function decodeGif(buf: Uint8Array): Promise<DecodedImage> {
+async function decodeGif(buf: Uint8Array, signal?: AbortSignal): Promise<DecodedImage> {
 	// GifReader parses every block, and builds an object for each frame, in its constructor.
 	checkScan(scanGif(buf, LIMITS.frames));
 	const reader = new GifReader(buf);
@@ -100,6 +100,7 @@ async function decodeGif(buf: Uint8Array): Promise<DecodedImage> {
 	const patch = new Uint8Array(width * height * 4);
 	for (let i = 0; i < reader.numFrames(); i++) {
 		if (i > 0) await yieldToEventLoop();
+		signal?.throwIfAborted();
 		const info = reader.frameInfo(i);
 		delays.push(normalizeDelay(info.delay * 10));
 		// Disposal 3 restores the canvas as it was before this frame was drawn.
@@ -134,18 +135,20 @@ async function decodeGif(buf: Uint8Array): Promise<DecodedImage> {
 	return { frames, delays };
 }
 
-async function decodePng(buf: Uint8Array): Promise<DecodedImage> {
+async function decodePng(buf: Uint8Array, signal?: AbortSignal): Promise<DecodedImage> {
 	const { width, height, frames: count } = probePng(buf);
 	checkSize(width, height, Math.max(1, count));
 	// readPng checks the sizes before it inflates and hands UPNG.toRGBA8 rows that are already unfiltered.
-	const img = await readPng(buf, checkSize, LIMITS.frames);
+	const img = await readPng(buf, checkSize, LIMITS.frames, signal);
 	// The headers were checked first; check what the decoder really produced as well.
 	checkSize(img.width, img.height, Math.max(1, img.frames.length));
 	await yieldToEventLoop();
+	signal?.throwIfAborted();
 	const rgbaFrames = UPNG.toRGBA8(img);
 	const frames: Sprite[] = [];
 	for (let i = 0; i < rgbaFrames.length; i++) {
 		if (i > 0) await yieldToEventLoop();
+		signal?.throwIfAborted();
 		frames.push(toSprite(new Uint8Array(rgbaFrames[i]!), img.width, img.height));
 	}
 	return { frames, delays: rgbaFrames.map((_, i) => normalizeDelay(img.frames[i]?.delay)) };
@@ -153,15 +156,17 @@ async function decodePng(buf: Uint8Array): Promise<DecodedImage> {
 
 let webpReady = false;
 
-async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
+async function decodeWebp(buf: Buffer, signal?: AbortSignal): Promise<DecodedImage> {
 	// Image.load builds an object for every ANMF chunk before it returns.
 	checkScan(scanWebp(buf, LIMITS.frames));
 	if (!webpReady) {
 		await WebPImage.initLib();
 		webpReady = true;
 	}
+	signal?.throwIfAborted();
 	const image = new WebPImage();
 	await image.load(buf);
+	signal?.throwIfAborted();
 	const { width, height } = image;
 	checkSize(width, height, image.hasAnim ? image.frames.length : 1);
 	if (!image.hasAnim) {
@@ -173,7 +178,9 @@ async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
 		if (coded.width !== width || coded.height !== height) {
 			throw new CharacterImageError(`the WebP header says ${width}x${height} but the image data is ${coded.width}x${coded.height}`);
 		}
-		return { frames: [toSprite(new Uint8Array(await image.getImageData()), width, height)], delays: [DEFAULT_DELAY_MS] };
+		const pixels = await image.getImageData();
+		signal?.throwIfAborted();
+		return { frames: [toSprite(new Uint8Array(pixels), width, height)], delays: [DEFAULT_DELAY_MS] };
 	}
 	// Check every frame before decoding the first one.
 	for (let i = 0; i < image.frames.length; i++) {
@@ -197,7 +204,9 @@ async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
 		const left = f.x * 2;
 		const top = f.y * 2;
 		await yieldToEventLoop();
+		signal?.throwIfAborted();
 		const data = await image.getFrameData(i);
+		signal?.throwIfAborted();
 		delays.push(normalizeDelay(f.delay));
 		for (let y = 0; y < f.height; y++) {
 			for (let x = 0; x < f.width; x++) {
@@ -227,27 +236,32 @@ async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
 	return { frames, delays };
 }
 
-/** Decodes a GIF, APNG, animated WebP or still PNG/WebP. Throws `CharacterImageError` with a readable reason. */
-export async function decodeImage(buf: Buffer): Promise<DecodedImage> {
+/**
+ * Decodes a GIF, APNG, animated WebP or still PNG/WebP. Throws `CharacterImageError` with a readable reason. When
+ * `signal` is aborted the decode stops at its next frame or chunk boundary and rejects with the signal's reason.
+ */
+export async function decodeImage(buf: Buffer, signal?: AbortSignal): Promise<DecodedImage> {
+	signal?.throwIfAborted();
 	const format = detectFormat(buf);
 	if (!format) throw new CharacterImageError("not a GIF, PNG or WebP image");
 	try {
-		if (format === "gif") return await decodeGif(buf);
-		if (format === "png") return await decodePng(buf);
-		return await decodeWebp(buf);
+		if (format === "gif") return await decodeGif(buf, signal);
+		if (format === "png") return await decodePng(buf, signal);
+		return await decodeWebp(buf, signal);
 	} catch (error) {
-		if (error instanceof CharacterImageError) throw error;
+		if (error instanceof CharacterImageError || signal?.aborted) throw error;
 		throw new CharacterImageError(`could not decode the ${format.toUpperCase()}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 }
 
-export async function loadImageFile(path: string): Promise<DecodedImage> {
+/** Reads and decodes an image file. Aborting `signal` stops the read or the decode and rejects with its reason. */
+export async function loadImageFile(path: string, signal?: AbortSignal): Promise<DecodedImage> {
 	let buf: Buffer;
 	try {
-		buf = await readBoundedFile(path, LIMITS.fileBytes);
+		buf = await readBoundedFile(path, LIMITS.fileBytes, signal);
 	} catch (error) {
 		if (error instanceof BoundedFileError) throw new CharacterImageError(error.message);
 		throw error;
 	}
-	return decodeImage(buf);
+	return decodeImage(buf, signal);
 }

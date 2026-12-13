@@ -29,10 +29,10 @@ function expandPath(input: string, cwd: string): string {
 }
 
 /** Turns a config value into a character. Undefined means the character is off. Throws when an image cannot be read. */
-async function resolveCharacter(value: string): Promise<Character | undefined> {
+async function resolveCharacter(value: string, signal?: AbortSignal): Promise<Character | undefined> {
 	if (value === CHARACTER_OFF) return undefined;
 	if (isBuiltinName(value)) return builtinCharacter(value);
-	return customCharacter(value, await loadImageFile(value));
+	return customCharacter(value, await loadImageFile(value, signal));
 }
 
 export default function (pi: ExtensionAPI) {
@@ -54,7 +54,8 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	// Taken by every image load and /powermode character, and invalidated on shutdown, so a slow image read cannot
-	// overwrite a newer choice or notify through a session that has ended.
+	// overwrite a newer choice or notify through a session that has ended. Its signal also stops the read and the
+	// decode of the image that was replaced.
 	const characterChoice = new Latest();
 	// A failed save never stops Power Mode; the user is told once per command and the setting stays in memory.
 	const saveAndReport = (ctx: ExtensionContext) => {
@@ -69,7 +70,7 @@ export default function (pi: ExtensionAPI) {
 		// the default character shows until it is ready.
 		if (config.character !== CHARACTER_OFF && !isBuiltinName(config.character)) {
 			const choice = characterChoice.next();
-			resolveCharacter(config.character).then(
+			resolveCharacter(config.character, choice).then(
 				(character) => {
 					if (characterChoice.isCurrent(choice)) controller.setCharacter(character);
 				},
@@ -132,7 +133,7 @@ export default function (pi: ExtensionAPI) {
 				const wanted = choice === "default" ? DEFAULT_CHARACTER_NAME : choice === CHARACTER_OFF || isBuiltinName(choice) ? choice : expandPath(choice, ctx.cwd);
 				const ticket = characterChoice.next();
 				try {
-					const character = await resolveCharacter(wanted);
+					const character = await resolveCharacter(wanted, ticket);
 					if (!characterChoice.isCurrent(ticket)) return;
 					controller.setCharacter(character);
 					config.character = wanted;

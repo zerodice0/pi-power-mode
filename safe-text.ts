@@ -14,16 +14,18 @@ export function safeText(value: unknown): string {
 		.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "");
 }
 
-/** A counter whose older tickets stop being current as soon as a newer one is taken or the counter is invalidated. */
+/** The signal doubles as a ticket: a new choice or session shutdown cancels the old work and its result. */
 export class Latest {
-	private current = 0;
-	next(): number {
-		return ++this.current;
+	private current?: AbortController;
+	next(): AbortSignal {
+		this.invalidate();
+		this.current = new AbortController();
+		return this.current.signal;
 	}
 	invalidate(): void {
-		this.current++;
+		this.current?.abort();
 	}
-	isCurrent(ticket: number): boolean {
-		return ticket === this.current;
+	isCurrent(signal: AbortSignal): boolean {
+		return signal === this.current?.signal && !signal.aborted;
 	}
 }
