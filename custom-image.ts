@@ -1,9 +1,11 @@
-import { readFile, stat } from "node:fs/promises";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import omggif from "omggif";
 import webpmux from "node-webpmux";
 import UPNG from "upng-js";
-import { type Sprite, limitSize } from "./sprite.ts";
+import { BoundedFileError, MAX_FILE_BYTES, readBoundedFile } from "./bounded-file.ts";
+import { type ContainerScan, scanGif, scanWebp } from "./frame-scan.ts";
+import { probePng, readPng } from "./png-guard.ts";
+import { type Sprite, limitSize, limitSizeCopy } from "./sprite.ts";
 
 // The decoders are CommonJS packages, so Node only offers their default export.
 const { GifReader } = omggif;
@@ -11,7 +13,7 @@ const { Image: WebPImage } = webpmux;
 
 /** What a custom character image may cost. Decoding runs on pi's main thread, so the limits are tight. */
 export const LIMITS = {
-	fileBytes: 20 * 1024 * 1024,
+	fileBytes: MAX_FILE_BYTES,
 	frames: 120,
 	/** Width times height of one frame. */
 	framePixels: 4 * 1024 * 1024,
@@ -46,6 +48,15 @@ function checkSize(width: number, height: number, frames: number): void {
 	}
 }
 
+/**
+ * Applies the frame and size limits to a container walk made before the decoder library ran. The libraries
+ * create an object per frame while they parse, so the count has to be checked first.
+ */
+function checkScan(scan: ContainerScan): void {
+	if (scan.exceeded) throw new CharacterImageError(`too many frames (at most ${LIMITS.frames})`);
+	if (scan.width && scan.height) checkSize(scan.width, scan.height, Math.max(1, scan.frames));
+}
+
 export type Format = "gif" | "png" | "webp";
 
 export function detectFormat(buf: Uint8Array): Format | undefined {
@@ -56,65 +67,64 @@ export function detectFormat(buf: Uint8Array): Format | undefined {
 	return undefined;
 }
 
-/**
- * Reads width, height and frame count from the PNG chunk headers, before any pixel is inflated. The frame count is
- * the larger of the declared one (acTL) and the number of frame control chunks (fcTL) actually present, because the
- * decoder inflates every fcTL frame whatever acTL says.
- */
-export function probePng(buf: Uint8Array): { width: number; height: number; frames: number } {
-	const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-	let width = 0;
-	let height = 0;
-	let declared = 1;
-	let controlChunks = 0;
-	for (let pos = 8; pos + 8 <= buf.length; ) {
-		const length = view.getUint32(pos);
-		const type = String.fromCharCode(...buf.subarray(pos + 4, pos + 8));
-		if (type === "IHDR" && pos + 16 <= buf.length) {
-			width = view.getUint32(pos + 8);
-			height = view.getUint32(pos + 12);
-		} else if (type === "acTL" && pos + 12 <= buf.length) {
-			declared = view.getUint32(pos + 8);
-		} else if (type === "fcTL") {
-			controlChunks++;
-		} else if (type === "IEND") {
-			break;
-		}
-		pos += 12 + length;
-	}
-	return { width, height, frames: Math.max(declared, controlChunks) };
-}
+export { probePng };
 
 function toSprite(rgba: Uint8Array, width: number, height: number): Sprite {
 	return limitSize({ width, height, rgba }, KEEP_SIDE);
 }
 
+/** A frame of the canvas that keeps being drawn on: the sprite gets its own pixels, copied only when not shrunk. */
+function snapshotSprite(canvas: Uint8Array, width: number, height: number): Sprite {
+	return limitSizeCopy({ width, height, rgba: canvas }, KEEP_SIDE);
+}
+
 async function decodeGif(buf: Uint8Array): Promise<DecodedImage> {
+	// GifReader parses every block, and builds an object for each frame, in its constructor.
+	checkScan(scanGif(buf, LIMITS.frames));
 	const reader = new GifReader(buf);
 	const { width, height } = reader;
 	checkSize(width, height, reader.numFrames());
+	// A frame is decoded into an index stream of its own width times height, so every frame must lie inside the
+	// canvas before the first one is decoded.
+	for (let i = 0; i < reader.numFrames(); i++) {
+		const f = reader.frameInfo(i);
+		if (f.width < 1 || f.height < 1 || f.x < 0 || f.y < 0 || f.x + f.width > width || f.y + f.height > height) {
+			throw new CharacterImageError(`frame ${i + 1} lies outside the ${width}x${height} canvas`);
+		}
+	}
 	const canvas = new Uint8Array(width * height * 4);
 	const frames: Sprite[] = [];
 	const delays: number[] = [];
 	let saved: Uint8Array | undefined;
+	// One scratch buffer for every frame. The decoder writes opaque pixels only, so it is cleared before each frame.
+	const patch = new Uint8Array(width * height * 4);
 	for (let i = 0; i < reader.numFrames(); i++) {
 		if (i > 0) await yieldToEventLoop();
 		const info = reader.frameInfo(i);
 		delays.push(normalizeDelay(info.delay * 10));
 		// Disposal 3 restores the canvas as it was before this frame was drawn.
-		if (info.disposal === 3) saved = canvas.slice();
-		const patch = new Uint8Array(width * height * 4);
+		if (info.disposal === 3) {
+			if (!saved) saved = new Uint8Array(canvas.length);
+			saved.set(canvas);
+		}
+		if (i > 0) patch.fill(0);
 		reader.decodeAndBlitFrameRGBA(i, patch);
+		// Only the frame's own rectangle is read. A small interlaced frame can make the decoder write rows beyond
+		// it, and those pixels must not reach the canvas.
+		const rowBytes = info.width * 4;
 		for (let y = info.y; y < info.y + info.height; y++) {
-			for (let x = info.x; x < info.x + info.width; x++) {
-				const p = (y * width + x) * 4;
+			const start = (y * width + info.x) * 4;
+			const end = start + rowBytes;
+			for (let p = start; p < end; p += 4) {
 				if (patch[p + 3]) {
-					canvas.set(patch.subarray(p, p + 3), p);
+					canvas[p] = patch[p]!;
+					canvas[p + 1] = patch[p + 1]!;
+					canvas[p + 2] = patch[p + 2]!;
 					canvas[p + 3] = 255;
 				}
 			}
 		}
-		frames.push(toSprite(canvas.slice(), width, height));
+		frames.push(snapshotSprite(canvas, width, height));
 		if (info.disposal === 2) {
 			for (let y = info.y; y < info.y + info.height; y++) canvas.fill(0, (y * width + info.x) * 4, (y * width + info.x + info.width) * 4);
 		} else if (info.disposal === 3 && saved) {
@@ -127,8 +137,8 @@ async function decodeGif(buf: Uint8Array): Promise<DecodedImage> {
 async function decodePng(buf: Uint8Array): Promise<DecodedImage> {
 	const { width, height, frames: count } = probePng(buf);
 	checkSize(width, height, Math.max(1, count));
-	await yieldToEventLoop();
-	const img = UPNG.decode(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer);
+	// readPng checks the sizes before it inflates and hands UPNG.toRGBA8 rows that are already unfiltered.
+	const img = await readPng(buf, checkSize, LIMITS.frames);
 	// The headers were checked first; check what the decoder really produced as well.
 	checkSize(img.width, img.height, Math.max(1, img.frames.length));
 	await yieldToEventLoop();
@@ -144,6 +154,8 @@ async function decodePng(buf: Uint8Array): Promise<DecodedImage> {
 let webpReady = false;
 
 async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
+	// Image.load builds an object for every ANMF chunk before it returns.
+	checkScan(scanWebp(buf, LIMITS.frames));
 	if (!webpReady) {
 		await WebPImage.initLib();
 		webpReady = true;
@@ -153,19 +165,37 @@ async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
 	const { width, height } = image;
 	checkSize(width, height, image.hasAnim ? image.frames.length : 1);
 	if (!image.hasAnim) {
+		// libwebp decodes the size stored in the compressed data, and node-webpmux copies width * height * 4 bytes
+		// from the container's size; the two must agree before anything is decoded.
+		const coded = image.data.vp8 ?? image.data.vp8l;
+		if (!coded) throw new CharacterImageError("the WebP holds no image data");
+		checkSize(coded.width, coded.height, 1);
+		if (coded.width !== width || coded.height !== height) {
+			throw new CharacterImageError(`the WebP header says ${width}x${height} but the image data is ${coded.width}x${coded.height}`);
+		}
 		return { frames: [toSprite(new Uint8Array(await image.getImageData()), width, height)], delays: [DEFAULT_DELAY_MS] };
+	}
+	// Check every frame before decoding the first one.
+	for (let i = 0; i < image.frames.length; i++) {
+		const f = image.frames[i]!;
+		// The ANMF offsets are stored halved: the real pixel offset is twice the value node-webpmux reports.
+		if (f.width < 1 || f.height < 1 || f.x * 2 + f.width > width || f.y * 2 + f.height > height) {
+			throw new CharacterImageError(`frame ${i + 1} lies outside the ${width}x${height} canvas`);
+		}
+		// The ANMF size, not the compressed data's, sizes the buffer node-webpmux reads back from libwebp.
+		const coded = f.vp8 ?? f.vp8l;
+		if (!coded) throw new CharacterImageError(`frame ${i + 1} holds no image data`);
+		if (coded.width !== f.width || coded.height !== f.height) {
+			throw new CharacterImageError(`frame ${i + 1} header says ${f.width}x${f.height} but its image data is ${coded.width}x${coded.height}`);
+		}
 	}
 	const canvas = new Uint8Array(width * height * 4);
 	const frames: Sprite[] = [];
 	const delays: number[] = [];
 	for (let i = 0; i < image.frames.length; i++) {
 		const f = image.frames[i]!;
-		// The ANMF offsets are stored halved: the real pixel offset is twice the value node-webpmux reports.
 		const left = f.x * 2;
 		const top = f.y * 2;
-		if (f.width < 1 || f.height < 1 || left + f.width > width || top + f.height > height) {
-			throw new CharacterImageError(`frame ${i + 1} lies outside the ${width}x${height} canvas`);
-		}
 		await yieldToEventLoop();
 		const data = await image.getFrameData(i);
 		delays.push(normalizeDelay(f.delay));
@@ -189,7 +219,7 @@ async function decodeWebp(buf: Buffer): Promise<DecodedImage> {
 				}
 			}
 		}
-		frames.push(toSprite(canvas.slice(), width, height));
+		frames.push(snapshotSprite(canvas, width, height));
 		if (f.dispose) {
 			for (let y = 0; y < f.height; y++) canvas.fill(0, ((top + y) * width + left) * 4, ((top + y) * width + left + f.width) * 4);
 		}
@@ -212,21 +242,12 @@ export async function decodeImage(buf: Buffer): Promise<DecodedImage> {
 }
 
 export async function loadImageFile(path: string): Promise<DecodedImage> {
-	let size: number;
-	try {
-		const info = await stat(path);
-		if (!info.isFile()) throw new CharacterImageError("not a file");
-		size = info.size;
-	} catch (error) {
-		if (error instanceof CharacterImageError) throw error;
-		throw new CharacterImageError(`cannot read the file: ${error instanceof Error ? error.message : String(error)}`);
-	}
-	if (size > LIMITS.fileBytes) throw new CharacterImageError(`file is too large (${size} bytes, at most ${LIMITS.fileBytes})`);
 	let buf: Buffer;
 	try {
-		buf = await readFile(path);
+		buf = await readBoundedFile(path, LIMITS.fileBytes);
 	} catch (error) {
-		throw new CharacterImageError(`cannot read the file: ${error instanceof Error ? error.message : String(error)}`);
+		if (error instanceof BoundedFileError) throw new CharacterImageError(error.message);
+		throw error;
 	}
 	return decodeImage(buf);
 }

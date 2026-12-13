@@ -1,5 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { MAX_FILE_BYTES } from "./bounded-file.ts";
 
 /** The character shown when none is chosen. Kept here so the config module needs nothing from pi. */
 export const DEFAULT_CHARACTER_NAME = "kidori";
@@ -27,17 +29,93 @@ export function parseConfig(raw: unknown): PowerModeConfig {
 	return { enabled: obj.enabled !== false, shake: obj.shake === true, character };
 }
 
+// A pipe in place of the config must not block pi during startup or a save.
+function readConfigFile(path: string): { raw: unknown; mode: number } {
+	const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+	try {
+		const info = fstatSync(fd);
+		if (!info.isFile()) throw new Error("not a regular file");
+		if (info.size > MAX_FILE_BYTES) throw new Error(`config is too large (at most ${MAX_FILE_BYTES} bytes)`);
+		// Read only the reported size plus one byte. Never parse a prefix of a changing file before replacing it.
+		const bytes = Buffer.alloc(info.size + 1);
+		let used = 0;
+		while (used < bytes.length) {
+			const n = readSync(fd, bytes, used, bytes.length - used, used);
+			if (n === 0) break;
+			used += n;
+		}
+		if (used !== info.size) throw new Error("the config changed while it was being read");
+		try {
+			return { raw: JSON.parse(bytes.toString("utf8", 0, used)), mode: info.mode & 0o777 };
+		} catch {
+			throw new Error("invalid JSON; fix or remove the file");
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
 export function loadConfig(path: string): PowerModeConfig {
 	try {
-		return parseConfig(JSON.parse(readFileSync(path, "utf8")));
+		return parseConfig(readConfigFile(path).raw);
 	} catch {
 		return parseConfig(undefined);
 	}
 }
 
-export function saveConfig(config: PowerModeConfig, path: string): void {
+export type SaveResult = { ok: true } | { ok: false; error: string };
+
+/**
+ * Finds the file to replace. A missing path is a new file. An existing config must be a regular file (or a link to
+ * one) holding a JSON object, so a broken or unreadable file is reported instead of being overwritten with defaults.
+ * Returns the real path and the existing file's mode, if any.
+ */
+function saveTarget(path: string): { target: string; mode?: number } {
+	const info = lstatSync(path, { throwIfNoEntry: false });
+	if (!info) return { target: path };
+	const target = info.isSymbolicLink() ? realpathSync(path) : path; // a dangling or looping link throws
+	const { raw, mode } = readConfigFile(target);
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error("expected a JSON object; fix or remove the file");
+	}
+	return { target, mode };
+}
+
+/**
+ * Writes the config through a temporary file in the same directory and renames it over the target, so a crash or a
+ * full disk leaves the old file whole. Only a temporary file this call created is ever removed. A symlinked config
+ * is written through to its target; a dangling link, a non-regular file or an existing file that is not valid JSON
+ * is left alone and reported. Never throws: the caller keeps running and tells the user when `ok` is false.
+ * `tempName` exists for tests.
+ */
+export function saveConfig(
+	config: PowerModeConfig,
+	path: string,
+	tempName: (target: string) => string = (target) => `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+): SaveResult {
+	let temp: string | undefined; // set only once this call has created the file
 	try {
-		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(path, `${JSON.stringify({ enabled: config.enabled, shake: config.shake, character: config.character }, null, 2)}\n`);
-	} catch {}
+		const { target, mode } = saveTarget(path);
+		mkdirSync(dirname(target), { recursive: true });
+		const name = tempName(target);
+		const body = Buffer.from(`${JSON.stringify({ enabled: config.enabled, shake: config.shake, character: config.character }, null, 2)}\n`, "utf8");
+		if (body.length > MAX_FILE_BYTES) throw new Error(`config is too large (at most ${MAX_FILE_BYTES} bytes)`);
+		const fd = openSync(name, "wx", mode ?? 0o600);
+		temp = name;
+		try {
+			writeFileSync(fd, body);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+		renameSync(name, target);
+		return { ok: true };
+	} catch (error) {
+		if (temp) {
+			try {
+				unlinkSync(temp);
+			} catch {}
+		}
+		return { ok: false, error: error instanceof Error ? error.message : String(error) };
+	}
 }

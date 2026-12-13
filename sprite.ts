@@ -72,6 +72,15 @@ export function limitSize(src: Sprite, max: number): Sprite {
 	return fitWithin(src, max, max);
 }
 
+/**
+ * Like `limitSize`, but the result never shares memory with `src`: a shrunk image is a new buffer anyway, so only an
+ * image already within `max` is copied. Use it on a buffer that is reused afterwards (a canvas being composed).
+ */
+export function limitSizeCopy(src: Sprite, max: number): Sprite {
+	const sprite = limitSize(src, max);
+	return sprite === src ? { ...src, rgba: new Uint8Array(src.rgba) } : sprite;
+}
+
 /** Flatten vertically (the bottom edge stays where it is, the caller anchors it). */
 export function squashHeight(src: Sprite, factor: number): Sprite {
 	if (factor >= 1) return src;

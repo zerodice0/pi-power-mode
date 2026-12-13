@@ -42,6 +42,10 @@ State is saved in `power-mode.json` in pi's agent directory (`~/.pi/agent` by de
 `character` is a built-in name, `off`, or the absolute path of an image file. A missing file or field means
 `enabled: true`, `shake: false`, `character: "kidori"`.
 
+If the config file is unreadable, exceeds 20 MiB, or does not contain a JSON object, Power Mode uses the
+defaults without overwriting the file. Commands still take effect in the current session. A `not saved` warning means you
+need to fix the file or its permissions and run the command again to save the change.
+
 ## Characters
 
 The four built-in characters are 24 px dot maps drawn at 1x on 9x18 px cells and 2x on 18x36 px cells.
@@ -73,7 +77,9 @@ inside the screen. When the character is not shown, the blank area stays one lin
 - The image is fitted into a 20 px square on 9x18 px cells (40 px on 18x36 px cells). Idle shows the first
   frame, dancing plays the animation (a still image bobs), a jump lifts the whole image and lowers it
   again, and collapse flattens it.
-- If the file cannot be read or is over a limit, a warning appears and the default character is used instead.
+- Frame rectangles must fit the canvas. WebP image sizes must agree with the container, and PNG/APNG data
+  must decompress to the size allowed by the image or frame header.
+- If the file cannot be read, fails validation or is over a limit, a warning appears and the default character is used instead.
 - Only use images you have the rights to. The package does not check where your image comes from.
 
 ## Shake

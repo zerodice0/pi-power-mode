@@ -14,6 +14,8 @@ export class CharacterController {
 	generation = 0;
 	private machine: CharacterMachine;
 	private timer: ReturnType<typeof setTimeout> | undefined;
+	/** The `nextChangeAt` the running timer was set for. */
+	private timerDueAt: number | undefined;
 	private request: (() => void) | undefined;
 	private readonly now: () => number;
 
@@ -63,14 +65,13 @@ export class CharacterController {
 	shown(pose: Pose, requestRender: () => void): void {
 		this.request = requestRender;
 		this.visible = true;
-		this.arm(pose.nextChangeAt === undefined ? undefined : Math.max(1, pose.nextChangeAt - this.now()));
+		this.arm(pose.nextChangeAt);
 	}
 
 	/** The editor did not draw the character (no room, other path): events and timers stop asking for renders. */
 	hidden(): void {
 		this.visible = false;
-		if (this.timer) clearTimeout(this.timer);
-		this.timer = undefined;
+		this.disarm();
 	}
 
 	/** Pose for this render, scheduling the next render. Shorthand for `peek` and `shown`. */
@@ -80,14 +81,26 @@ export class CharacterController {
 		return pose;
 	}
 
-	private arm(delay: number | undefined): void {
-		if (this.timer) clearTimeout(this.timer);
-		this.timer = undefined;
-		if (delay === undefined || !this.visible) return;
+	/** Particle ticks and key presses render far more often than the pose changes, so a timer for the same moment stays. */
+	private arm(dueAt: number | undefined): void {
+		if (dueAt === undefined || !this.visible) {
+			this.disarm();
+			return;
+		}
+		if (this.timer && this.timerDueAt === dueAt) return;
+		this.disarm();
+		this.timerDueAt = dueAt;
 		this.timer = setTimeout(() => {
 			this.timer = undefined;
+			this.timerDueAt = undefined;
 			this.request?.();
-		}, delay);
+		}, Math.max(1, dueAt - this.now()));
+	}
+
+	private disarm(): void {
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = undefined;
+		this.timerDueAt = undefined;
 	}
 
 	private wake(): void {
@@ -95,8 +108,7 @@ export class CharacterController {
 	}
 
 	stop(): void {
-		if (this.timer) clearTimeout(this.timer);
-		this.timer = undefined;
+		this.disarm();
 		this.request = undefined;
 		this.visible = false;
 	}

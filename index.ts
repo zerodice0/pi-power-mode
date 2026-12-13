@@ -13,12 +13,13 @@
  */
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
-import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { CharacterController } from "./character-controller.ts";
 import { BUILTIN_NAMES, type Character, builtinCharacter, customCharacter, isBuiltinName } from "./character.ts";
 import { CHARACTER_OFF, DEFAULT_CHARACTER_NAME, configPath, loadConfig, saveConfig } from "./config.ts";
 import { loadImageFile } from "./custom-image.ts";
 import { PowerEditor, live } from "./editor.ts";
+import { Latest, safeText } from "./safe-text.ts";
 
 const USAGE = "Usage: /powermode [on|off|status] | /powermode shake [on|off] | /powermode character [kidori|bun|boxbot|jelly|default|off|<image file>]";
 
@@ -42,7 +43,7 @@ export default function (pi: ExtensionAPI) {
 	);
 	// A run that hit an error ends in collapse, not in the jump for a finished response.
 	let errorInRun = false;
-	const describe = () => `Power Mode: ${config.enabled ? "on" : "off"}, shake: ${config.shake ? "on" : "off"}, character: ${config.character}`;
+	const describe = () => `Power Mode: ${config.enabled ? "on" : "off"}, shake: ${config.shake ? "on" : "off"}, character: ${safeText(config.character)}`;
 
 	const apply = (ctx: { ui: { setEditorComponent: (f: any) => void } }) => {
 		for (const editor of live) editor.stop();
@@ -52,25 +53,37 @@ export default function (pi: ExtensionAPI) {
 		);
 	};
 
-	// Bumped by every /powermode character, so a slow image read cannot overwrite a newer choice.
-	let characterChoice = 0;
+	// Taken by every image load and /powermode character, and invalidated on shutdown, so a slow image read cannot
+	// overwrite a newer choice or notify through a session that has ended.
+	const characterChoice = new Latest();
+	// A failed save never stops Power Mode; the user is told once per command and the setting stays in memory.
+	const saveAndReport = (ctx: ExtensionContext) => {
+		const result = saveConfig(config, path);
+		if (result.ok) ctx.ui.notify(describe(), "info");
+		else ctx.ui.notify(`${describe()} (not saved to ${safeText(path)}: ${safeText(result.error)})`, "warning");
+	};
 
 	pi.on("session_start", (_event, ctx) => {
 		if (config.enabled) apply(ctx);
 		// A custom image is read in the background (even while Power Mode is off, so turning it on later shows it);
 		// the default character shows until it is ready.
 		if (config.character !== CHARACTER_OFF && !isBuiltinName(config.character)) {
-			const choice = ++characterChoice;
+			const choice = characterChoice.next();
 			resolveCharacter(config.character).then(
 				(character) => {
-					if (choice === characterChoice) controller.setCharacter(character);
+					if (characterChoice.isCurrent(choice)) controller.setCharacter(character);
 				},
-				(error) => ctx.ui.notify(`Power Mode: ${error instanceof Error ? error.message : String(error)}; showing ${DEFAULT_CHARACTER_NAME}`, "warning"),
+				(error) => {
+					if (characterChoice.isCurrent(choice)) ctx.ui.notify(`Power Mode: ${safeText(error)}; showing ${DEFAULT_CHARACTER_NAME}`, "warning");
+				},
 			);
+		} else {
+			characterChoice.invalidate();
 		}
 	});
 
 	pi.on("session_shutdown", () => {
+		characterChoice.invalidate();
 		for (const editor of live) editor.stop();
 		controller.stop();
 	});
@@ -117,20 +130,19 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				const wanted = choice === "default" ? DEFAULT_CHARACTER_NAME : choice === CHARACTER_OFF || isBuiltinName(choice) ? choice : expandPath(choice, ctx.cwd);
-				const ticket = ++characterChoice;
+				const ticket = characterChoice.next();
 				try {
 					const character = await resolveCharacter(wanted);
-					if (ticket !== characterChoice) return;
+					if (!characterChoice.isCurrent(ticket)) return;
 					controller.setCharacter(character);
 					config.character = wanted;
 				} catch (error) {
-					if (ticket !== characterChoice) return;
-					ctx.ui.notify(`Power Mode: ${error instanceof Error ? error.message : String(error)}; back to ${DEFAULT_CHARACTER_NAME}`, "warning");
+					if (!characterChoice.isCurrent(ticket)) return;
+					ctx.ui.notify(`Power Mode: ${safeText(error)}; back to ${DEFAULT_CHARACTER_NAME}`, "warning");
 					controller.setCharacter(builtinCharacter(DEFAULT_CHARACTER_NAME));
 					config.character = DEFAULT_CHARACTER_NAME;
 				}
-				saveConfig(config, path);
-				ctx.ui.notify(describe(), "info");
+				saveAndReport(ctx);
 				return;
 			}
 			if (cmd === "shake") {
@@ -139,8 +151,7 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				config.shake = value === undefined ? !config.shake : value === "on";
-				saveConfig(config, path);
-				ctx.ui.notify(describe(), "info");
+				saveAndReport(ctx);
 				return;
 			}
 			if (cmd !== "" && cmd !== "on" && cmd !== "off") {
@@ -148,9 +159,8 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			config.enabled = cmd === "on" ? true : cmd === "off" ? false : !config.enabled;
-			saveConfig(config, path);
 			apply(ctx);
-			ctx.ui.notify(describe(), "info");
+			saveAndReport(ctx);
 		},
 	});
 }

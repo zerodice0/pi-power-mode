@@ -16,7 +16,11 @@ declare module "upng-js" {
 	type Decoded = { width: number; height: number; frames: { delay: number }[] };
 	const UPNG: {
 		decode(buf: ArrayBuffer): Decoded;
-		toRGBA8(img: Decoded): ArrayBuffer[];
+		toRGBA8: {
+			(img: Decoded): ArrayBuffer[];
+			/** Converts the rows of one frame, in the image's color type and depth, to RGBA. */
+			decodeImage(data: Uint8Array, width: number, height: number, image: unknown): Uint8Array;
+		};
 	};
 	export default UPNG;
 }
@@ -32,7 +36,24 @@ declare module "node-webpmux" {
 		 * `x` and `y` are the raw ANMF values, which the WebP format stores halved: the frame's real pixel offset is
 		 * `2 * x` and `2 * y`. `width` and `height` are real pixels.
 		 */
-		frames: { x: number; y: number; width: number; height: number; delay: number; blend: boolean; dispose: boolean }[];
+		frames: {
+			x: number;
+			y: number;
+			width: number;
+			height: number;
+			delay: number;
+			blend: boolean;
+			dispose: boolean;
+			/** Size read from the compressed data itself, which may differ from `width` and `height`. */
+			vp8?: { width: number; height: number };
+			vp8l?: { width: number; height: number };
+		}[];
+		/** Parsed chunks. `extended` is the VP8X size; `vp8` and `vp8l` the size stored in the compressed data. */
+		data: {
+			extended?: { width: number; height: number };
+			vp8?: { width: number; height: number };
+			vp8l?: { width: number; height: number };
+		};
 		getImageData(): Promise<Buffer>;
 		getFrameData(index: number): Promise<Buffer>;
 		setImageData(rgba: Buffer, options?: { width?: number; height?: number; lossless?: number; exact?: boolean }): Promise<void>;

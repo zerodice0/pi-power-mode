@@ -12,8 +12,9 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { CharacterController } from "./character-controller.ts";
-import { encodePng, kittyImageSequence } from "./kitty.ts";
-import { type CharacterLayout, characterLayout, placeSprite } from "./layout.ts";
+import { DOT_MAX_PX, DOT_MIN_PX, drawDotImage } from "./dots.ts";
+import { encodePng, encodePngScanlines, kittyImageSequence } from "./kitty.ts";
+import { type CharacterLayout, characterLayout, placeSprite, validCellSize } from "./layout.ts";
 import { SHAKE_MARGIN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
 import { paste } from "./sprite.ts";
 
@@ -31,12 +32,6 @@ const MAX_FRAMES_WITHOUT_RENDER = 6;
 const PARTICLES_PER_KEY = 6;
 const GRAVITY = 0.09;
 const GLYPHS = ["*", "+", "•", "·", "x", "o"];
-// Dots are 3..6 px wide for an 18 px tall cell (scaled for other cell sizes); the largest sets the image margin.
-const DOT_MIN_PX = 3;
-const DOT_MAX_PX = 6;
-// Dots start on the top edge of the cursor cell so they are visible right away (the cursor cell itself is never painted).
-const DOT_SPAWN_LIFT = 0.45;
-
 type Particle = { x: number; y: number; vx: number; vy: number; life: number; maxLife: number; glyph: string; size: number; rgb: [number, number, number] };
 type DirectFrame = { lines: string[]; width: number; height: number };
 type LayoutBox = {
@@ -338,56 +333,11 @@ export class PowerEditor extends CustomEditor {
 	// only the bounding box of the dots, so the PNG stays small. The cursor cell is never painted.
 	// The negative z-index keeps typed text above the dots.
 	private drawDots(width: number, height: number): { col: number; sequence: string } | undefined {
-		const dims = getCellDimensions();
-		const cw = Math.max(1, Math.round(dims.widthPx));
-		const ch = Math.max(1, Math.round(dims.heightPx));
-		// Dot sizes are written for an 18 px tall cell; scale them for HiDPI cells.
-		const unit = ch / 18;
-		const margin = DOT_MAX_PX * unit;
-		type Dot = { cx: number; cy: number; size: number; rgb: [number, number, number]; a: number };
-		const dots: Dot[] = [];
-		let minCol = Infinity;
-		let maxCol = -Infinity;
-		let maxRow = -Infinity;
-		for (const p of this.particles) {
-			const cx = (p.x + 0.5) * cw;
-			const cy = (p.y + 0.5 - DOT_SPAWN_LIFT) * ch;
-			const col = Math.floor(cx / cw);
-			const row = Math.floor(cy / ch);
-			if (row < 0 || row >= height || col < 0 || col >= width) continue;
-			const [r, g, b] = p.rgb;
-			dots.push({ cx, cy, size: Math.max(2, Math.round(p.size * unit)), rgb: [r, g, b], a: Math.round(255 * (0.35 + 0.65 * (p.life / p.maxLife))) });
-			minCol = Math.min(minCol, Math.floor((cx - margin) / cw));
-			maxCol = Math.max(maxCol, Math.floor((cx + margin) / cw));
-			maxRow = Math.max(maxRow, Math.floor((cy + margin) / ch));
-		}
-		if (dots.length === 0) return undefined;
-		const col0 = Math.max(0, minCol);
-		const cols = Math.min(width - 1, maxCol) - col0 + 1;
-		const rows = Math.min(height - 1, maxRow) + 1;
-		if (cols < 1 || rows < 1) return undefined;
-		const w = cols * cw;
-		const h = rows * ch;
-		const rgba = new Uint8Array(w * h * 4);
-		for (const d of dots) {
-			const x0 = Math.round(d.cx - d.size / 2);
-			const y0 = Math.round(d.cy - d.size / 2);
-			for (let y = y0; y < y0 + d.size; y++) {
-				for (let x = x0; x < x0 + d.size; x++) {
-					const ix = x - col0 * cw;
-					if (ix < 0 || ix >= w || y < 0 || y >= h) continue;
-					if (this.isCursorCell(Math.floor(y / ch), Math.floor(x / cw))) continue;
-					// Round the corners of the larger dots.
-					if (d.size >= 3 && (x === x0 || x === x0 + d.size - 1) && (y === y0 || y === y0 + d.size - 1)) continue;
-					const o = (y * w + ix) * 4;
-					rgba[o] = d.rgb[0];
-					rgba[o + 1] = d.rgb[1];
-					rgba[o + 2] = d.rgb[2];
-					rgba[o + 3] = Math.max(rgba[o + 3]!, d.a);
-				}
-			}
-		}
-		return { col: col0, sequence: kittyImageSequence(encodePng(w, h, rgba), this.imageId, cols, rows) };
+		const cell = validCellSize(getCellDimensions());
+		if (!cell) return undefined;
+		const image = drawDotImage(this.particles, cell.widthPx, cell.heightPx, width, height, { row: this.cursorRow, col: this.cursorCol, width: this.cursorWidth });
+		if (!image) return undefined;
+		return { col: image.col, sequence: kittyImageSequence(encodePngScanlines(image.width, image.height, image.scanlines), this.imageId, image.cols, image.rows) };
 	}
 
 	// The character: one transparent PNG that covers the blank lines and the editor's top border row. It stands on
@@ -450,7 +400,8 @@ export class PowerEditor extends CustomEditor {
 	render(width: number): string[] {
 		this.framesWithoutRender = 0;
 		const kitty = useKitty();
-		const layout = this.controller?.character && kitty ? characterLayout(getCellDimensions()) : undefined;
+		const cell = this.controller?.character && kitty ? validCellSize(getCellDimensions()) : undefined;
+		const layout = cell ? characterLayout(cell) : undefined;
 		if (!layout) this.controller?.hidden();
 		this.skyRows = layout?.skyRows ?? SKY_ROWS;
 		const frame = [...Array.from({ length: this.skyRows }, () => ""), ...this.renderEditor(width)];

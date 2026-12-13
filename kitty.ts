@@ -28,14 +28,19 @@ function pngChunk(type: string, data: Buffer): Buffer {
 	return out;
 }
 
-/** Encode straight-alpha RGBA pixels as a PNG. */
-export function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
-	const stride = width * 4;
-	const raw = Buffer.alloc(height * (stride + 1));
-	for (let y = 0; y < height; y++) {
-		raw[y * (stride + 1)] = 0;
-		raw.set(rgba.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+/** Most pixels `encodePng` accepts, so a bad size cannot make it allocate gigabytes. */
+export const MAX_PNG_PIXELS = 4 * 1024 * 1024;
+
+function checkPngSize(width: number, height: number): void {
+	if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height > MAX_PNG_PIXELS) {
+		throw new RangeError(`PNG size ${width}x${height} is outside 1..${MAX_PNG_PIXELS} pixels`);
 	}
+}
+
+/** Encode PNG scanlines (each row is a filter byte, then RGBA pixels) as a PNG. Rows are used as they are. */
+export function encodePngScanlines(width: number, height: number, scanlines: Uint8Array): Buffer {
+	checkPngSize(width, height);
+	if (scanlines.length !== height * (width * 4 + 1)) throw new RangeError("PNG scanline data does not match the size");
 	const ihdr = Buffer.alloc(13);
 	ihdr.writeUInt32BE(width, 0);
 	ihdr.writeUInt32BE(height, 4);
@@ -44,9 +49,19 @@ export function encodePng(width: number, height: number, rgba: Uint8Array): Buff
 	return Buffer.concat([
 		Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
 		pngChunk("IHDR", ihdr),
-		pngChunk("IDAT", deflateSync(raw, { level: 1 })),
+		pngChunk("IDAT", deflateSync(scanlines, { level: 1 })),
 		pngChunk("IEND", Buffer.alloc(0)),
 	]);
+}
+
+/** Encode straight-alpha RGBA pixels as a PNG. */
+export function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
+	checkPngSize(width, height);
+	const stride = width * 4;
+	if (rgba.length !== height * stride) throw new RangeError("PNG pixel data does not match the size");
+	const raw = Buffer.alloc(height * (stride + 1));
+	for (let y = 0; y < height; y++) raw.set(rgba.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+	return encodePngScanlines(width, height, raw);
 }
 
 /** Kitty "transmit and display" command: no cursor move, fixed cell box, stable image id, z-index. */

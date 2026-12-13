@@ -6,6 +6,22 @@ export type CellSize = { widthPx: number; heightPx: number };
 /** Cell height for drawing the character grid at its native size. */
 const REFERENCE_CELL_HEIGHT = 18;
 
+/**
+ * Cell sizes the terminal may report (in pixels) that are still plausible. The size comes from the terminal's reply,
+ * and everything drawn is sized from it, so anything outside this range is treated as unusable.
+ */
+export const MIN_CELL_PX = 1;
+export const MAX_CELL_PX = 256;
+
+/** The rounded cell size, or undefined when the terminal reported something that is not a usable size. */
+export function validCellSize(cell: CellSize | undefined): CellSize | undefined {
+	if (!cell) return undefined;
+	const widthPx = Math.round(cell.widthPx);
+	const heightPx = Math.round(cell.heightPx);
+	if (!(widthPx >= MIN_CELL_PX && widthPx <= MAX_CELL_PX && heightPx >= MIN_CELL_PX && heightPx <= MAX_CELL_PX)) return undefined;
+	return { widthPx, heightPx };
+}
+
 export type CharacterLayout = {
 	cellW: number;
 	cellH: number;
@@ -21,8 +37,10 @@ export type CharacterLayout = {
 };
 
 export function characterLayout(cell: CellSize): CharacterLayout {
-	const cellW = Math.max(1, Math.round(cell.widthPx));
-	const cellH = Math.max(1, Math.round(cell.heightPx));
+	// Clamped as well, so the layout stays small even for a caller that skipped `validCellSize`.
+	const clamp = (px: number) => (Number.isFinite(px) ? Math.min(MAX_CELL_PX, Math.max(1, Math.round(px))) : REFERENCE_CELL_HEIGHT);
+	const cellW = clamp(cell.widthPx);
+	const cellH = clamp(cell.heightPx);
 	const scale = Math.max(1, Math.round(cellH / REFERENCE_CELL_HEIGHT));
 	const footOverlap = Math.floor(cellH / 2);
 	const skyRows = Math.max(1, Math.ceil((DOT_GRID * scale - footOverlap) / cellH));
