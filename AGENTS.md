@@ -1,10 +1,12 @@
 # pi-power-mode maintenance notes
 
-pi extension that replaces pi's input editor with `PowerEditor`, which spawns particles at the cursor while the text changes and, on the kitty path, shows a dancing dot-art character above the box.
+Power Mode for pi and omp. pi uses `PowerEditor`; omp keeps its own composer. Both spawn particles at the cursor while the text changes and, on the kitty path, show a dancing dot-art character above the box.
 
 ## Layout
 
-- `index.ts`: `/powermode on|off|status|shake on|off|character <name|file|default|off>`, config state, installs `PowerEditor` through `ctx.ui.setEditorComponent` on `session_start` and on `/powermode on|off`; stops running animations on reload and shutdown; feeds `agent_start`, `turn_end` (`outcome: "error"`) and `agent_settled` (`aborted`) into the character.
+- `power-mode.ts`: shared `/powermode` commands, configuration and cancellable character loading. `particles.ts`: shared burst, motion and glyph colors.
+- `index.ts`: pi installs `PowerEditor` through `ctx.ui.setEditorComponent` on `session_start` and on `/powermode on|off`; stops running animations on reload and shutdown; feeds `agent_start`, `turn_end` (`outcome: "error"`) and `agent_settled` (`aborted`) into the character.
+- `omp.ts`: omp terminal entry point, separate `OMP_POWERMODE_CONFIG` and `OMP_POWERMODE_RENDER`. `omp-render.ts` decorates the host painter's block, not raw input. Preserve its cursor and completion rows, and restore only our painter registrations. `omp-run.ts` waits for a final `agent_end` without continuation or pending work. `omp-host.d.ts` declares the host subset; never install a separate pi-tui registry.
 - `editor.ts`: `PowerEditor extends CustomEditor`. `handleInput` bursts when the text changes; `render` prepends the blank sky rows (one by default, or more if the character layout needs them) and finds the cursor from `CURSOR_MARKER`. The glyph path draws particles into the frame (`drawGlyphs`). On the kitty path only the character PNG (`drawCharacter`) goes into frame line 0; `drawDirectDots` writes the particle PNG (`drawDots`) directly to the terminal. `useKitty()` picks the path (`PI_POWERMODE_RENDER`, `TMUX`, `getCapabilities().images`).
 - `character-controller.ts`: shared state between the event handlers and the editor: the current character, the `CharacterMachine`, and one timer that requests a render only when the pose changes (nothing runs while the character is hidden).
 - `character.ts`: loads the dot maps (`characters/*.ts`) and builds custom characters; `motion.ts`: states, frame delays, the `CharacterMachine` (collapse > jump > dance > idle); `layout.ts`: blank-line count from the cell height and the sprite position; `sprite.ts`: nearest/box resize, squash, paste; `custom-image.ts`: GIF/APNG/WebP decoding with the limits; `vendor-types.d.ts`: minimal types for the three decoders.
@@ -12,7 +14,7 @@ pi extension that replaces pi's input editor with `PowerEditor`, which spawns pa
 - `kitty.ts`: PNG encoder and the kitty "transmit and display" sequence (`z=-1`, one stable image id re-sent every frame).
 - `shake.ts`: pure layout of the shake: inner width, left margin, border-row offsets, the 4-frame pattern.
 - `config.ts`: `power-mode.json` in pi's agent directory (`getAgentDir()`, resolved in `index.ts`; `enabled` default true, `shake` default false); `PI_POWERMODE_CONFIG` overrides the path.
-- `test/`: `power-mode.test.ts` (config, shake) and `character.test.ts` (dot maps, decoding and limits, motion timing, layout); `test/fixtures/` has a small GIF, APNG and WebP. Everything the tests import must stay free of pi packages so `node --test` runs without pi; `editor.ts` and `index.ts` are the only files that import pi and are checked by `npm run check` and by trial runs.
+- `test/`: `power-mode.test.ts` (config, shake), `omp.test.ts` (settlement, particle timing) and `character.test.ts` (dot maps, decoding and limits, motion timing, layout); `test/fixtures/` has a small GIF, APNG and WebP. Everything the tests import must stay free of host packages so `node --test` runs without pi or omp. Check the host adapters with `npm run check` and PTY trial runs.
 
 ## Rules
 
@@ -48,5 +50,5 @@ Tools needed for the full rebuild: `python3`, Pillow (`pip install Pillow`, in a
 - The kitty path in fullscreen (alt-screen) pi has been checked by emitted sequences in a headless terminal, not on screen. Particle ticks no longer repaint the character, but the dots can vanish for a frame when pi repaints images. The fallback is `PI_POWERMODE_RENDER=char`.
 - Custom images are decoded on pi's main thread when the command runs or the session starts, with a yield to the event loop between frames. The decode time of the largest allowed file was not measured; the 16M-pixel total limit is a guess at keeping it to about a second.
 - Typing with shake on is not verified when the terminal is resized mid-animation.
-- It replaces the editor, so it cannot coexist with another extension that does.
+- The pi entry replaces the editor, so it cannot coexist with another extension that does. The omp entry depends on the 19.6.1 terminal painter API and does not decorate native Tern surfaces.
 - The kitty path is verified only by its emitted sequences, not by pixels, outside a kitty-capable terminal.

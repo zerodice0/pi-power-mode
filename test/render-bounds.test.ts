@@ -5,7 +5,7 @@ import { builtinCharacter } from "../character.ts";
 import { CharacterController } from "../character-controller.ts";
 import { DOT_SPAWN_LIFT, type DotParticle, drawDotImage } from "../dots.ts";
 import { MAX_PNG_PIXELS, encodePng, encodePngScanlines } from "../kitty.ts";
-import { MAX_CELL_PX, MIN_CELL_PX, characterLayout, validCellSize } from "../layout.ts";
+import { MAX_CELL_PX, MIN_CELL_PX, characterLayout, ompDrawingCell, placeSprite, validCellSize } from "../layout.ts";
 
 // ---- terminal-reported cell sizes ----
 
@@ -18,6 +18,18 @@ test("validCellSize keeps real cells and refuses sizes the terminal cannot mean"
 		assert.equal(validCellSize({ widthPx, heightPx }), undefined, `${widthPx}x${heightPx}`);
 	}
 	assert.equal(validCellSize(undefined), undefined);
+});
+
+test("omp keeps Kidori compact at remote font sizes and with placeholder cell metrics", () => {
+	const { sprite } = builtinCharacter("kidori").render({ state: "idle", frame: 0 }, 1);
+	for (const cell of [undefined, { w: 1, h: 1 }, { w: 5, h: 12 }, { w: 9, h: 18 }, { w: 18, h: 36 }]) {
+		const layout = characterLayout(ompDrawingCell(cell));
+		const box = placeSprite(layout, sprite, 0, 0, 1, 117)!;
+		assert.equal(layout.skyRows, 1);
+		assert.ok(box.cols <= 4);
+		const aspect = cell && cell.h > 1 ? cell.w / cell.h : 0.5;
+		assert.ok(Math.abs((layout.cellH * aspect) / layout.cellW - 1) < 0.1);
+	}
 });
 
 test("characterLayout stays small whatever size it is given", () => {

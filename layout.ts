@@ -22,6 +22,17 @@ export function validCellSize(cell: CellSize | undefined): CellSize | undefined 
 	return { widthPx, heightPx };
 }
 
+/**
+ * Kitty scales the PNG into an explicit box of terminal cells. Keep the drawing grid
+ * independent of the font size, using only the cell aspect ratio. A square or tiny
+ * placeholder (notably 1x1) gives no useful font metrics, so use a normal 1:2 cell.
+ */
+export function ompDrawingCell(cell: { w: number; h: number } | undefined): CellSize {
+	const aspect = cell && cell.h > 1 ? cell.w / cell.h : 0;
+	const widthPx = aspect >= 1 / 3 && aspect <= 2 / 3 ? Math.round(REFERENCE_CELL_HEIGHT * aspect) : REFERENCE_CELL_HEIGHT / 2;
+	return { widthPx, heightPx: REFERENCE_CELL_HEIGHT };
+}
+
 export type CharacterLayout = {
 	cellW: number;
 	cellH: number;

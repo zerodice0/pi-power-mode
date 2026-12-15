@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.0] - 2026-12-15
+
+- Added an omp terminal extension in the same package. Use the same `/powermode` commands, characters, custom images and typing effects with separate settings for pi and omp.
+- The omp composer keeps its own editing and completion behavior. Shake temporarily switches to horizontal rules so that only the borders move.
+
 ## [0.2.5] - 2026-12-13
 
 - Custom images now have stricter checks on file size, frame counts, frame bounds and PNG decompression before large allocations. Switching characters or ending a session stops pending image work at the next cancellation point.

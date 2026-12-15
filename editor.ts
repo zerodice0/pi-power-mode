@@ -12,7 +12,8 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { CharacterController } from "./character-controller.ts";
-import { DOT_MAX_PX, DOT_MIN_PX, drawDotImage } from "./dots.ts";
+import { drawDotImage } from "./dots.ts";
+import { advance, burst, coloredGlyph, FRAME_MS, frameMs, type Particle } from "./particles.ts";
 import { encodePng, encodePngScanlines, kittyImageSequence } from "./kitty.ts";
 import { type CharacterLayout, characterLayout, placeSprite, validCellSize } from "./layout.ts";
 import { SHAKE_MARGIN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
@@ -22,17 +23,8 @@ import { paste } from "./sprite.ts";
 const SKY_ROWS = 1;
 // Encoded character images kept per editor (poses times positions).
 const CHARACTER_CACHE_SIZE = 64;
-const FRAME_MS = 33;
-// Inside herdr every particle frame becomes a full RGBA surface update for herdr's remote clients (phones over
-// the network), so particles tick less often there. Motion is scaled by the step, so they fly the same way.
-const HERDR_FRAME_MS = 50;
-const MAX_PARTICLES = 80;
 // Timer frames without an editor render before waiting bursts are dropped, on both paths.
 const MAX_FRAMES_WITHOUT_RENDER = 6;
-const PARTICLES_PER_KEY = 6;
-const GRAVITY = 0.09;
-const GLYPHS = ["*", "+", "•", "·", "x", "o"];
-type Particle = { x: number; y: number; vx: number; vy: number; life: number; maxLife: number; glyph: string; size: number; rgb: [number, number, number] };
 type DirectFrame = { lines: string[]; width: number; height: number };
 type LayoutBox = {
 	component: { children?: readonly unknown[] };
@@ -51,14 +43,6 @@ function editorBox(box: LayoutBox, editor: PowerEditor): LayoutBox | undefined {
 	return undefined;
 }
 
-function hsvToRgb(h: number, s: number, v: number): [number, number, number] {
-	const f = (n: number) => {
-		const k = (n + h / 60) % 6;
-		return Math.round(255 * (v - v * s * Math.max(0, Math.min(k, 4 - k, 1))));
-	};
-	return [f(5), f(3), f(1)];
-}
-
 // Particles may cover blank cells and the editor border, but never typed text.
 function isFreeCell(line: string, col: number): boolean {
 	const cell = stripTerminalSequences(sliceByColumn(line, col, 1));
@@ -70,10 +54,6 @@ function isFreeCell(line: string, col: number): boolean {
 }
 
 // ---- Kitty pixel path ----
-
-function frameMs(): number {
-	return process.env.TERM_PROGRAM === "herdr" ? HERDR_FRAME_MS : FRAME_MS;
-}
 
 function useKitty(): boolean {
 	const forced = process.env.PI_POWERMODE_RENDER;
@@ -153,24 +133,7 @@ export class PowerEditor extends CustomEditor {
 	}
 
 	private spawn(): void {
-		for (; this.pendingBursts > 0; this.pendingBursts--) {
-			const hue = Math.random() * 360;
-			for (let i = 0; i < PARTICLES_PER_KEY; i++) {
-				const maxLife = 10 + Math.floor(Math.random() * 10);
-				this.particles.push({
-					x: this.cursorCol,
-					y: this.cursorRow,
-					vx: (Math.random() - 0.5) * 1.6,
-					vy: -0.35 - Math.random() * 0.6,
-					life: maxLife,
-					maxLife,
-					glyph: GLYPHS[Math.floor(Math.random() * GLYPHS.length)]!,
-					size: DOT_MIN_PX + Math.floor(Math.random() * (DOT_MAX_PX - DOT_MIN_PX + 1)),
-					rgb: hsvToRgb((hue + Math.random() * 60) % 360, 0.75, 1),
-				});
-			}
-		}
-		if (this.particles.length > MAX_PARTICLES) this.particles.splice(0, this.particles.length - MAX_PARTICLES);
+		for (; this.pendingBursts > 0; this.pendingBursts--) burst(this.particles, this.cursorCol, this.cursorRow);
 	}
 
 	private start(): void {
@@ -225,16 +188,7 @@ export class PowerEditor extends CustomEditor {
 		}
 		if ((!kitty || this.pendingBursts > 0) && ++this.framesWithoutRender > MAX_FRAMES_WITHOUT_RENDER) this.pendingBursts = 0;
 		this.dotsSentThisFrame = false;
-		// Velocities, gravity and life are per 33 ms step; a slower timer takes proportionally larger steps.
-		const step = this.frameMs / FRAME_MS;
-		for (const p of this.particles) {
-			p.x += p.vx * step;
-			// Plus the gravity the skipped 33 ms steps would have added, so the arc matches the 33 ms one exactly.
-			p.y += p.vy * step + (GRAVITY * step * (step - 1)) / 2;
-			p.vy += GRAVITY * step;
-			p.life -= step;
-		}
-		this.particles = this.particles.filter((p) => p.life > 0);
+		advance(this.particles, this.frameMs);
 		const previousShakeOffset = this.shakeOffset;
 		this.shakeOffset = this.shakeQueue.shift() ?? 0;
 		if (this.particles.length === 0 && this.pendingBursts === 0 && this.shakeQueue.length === 0) {
@@ -323,9 +277,7 @@ export class PowerEditor extends CustomEditor {
 			if (row < 0 || row >= frame.length || col < 0 || col >= width) continue;
 			if (this.isCursorCell(row, col)) continue;
 			if (!isFreeCell(frame[row]!, col)) continue;
-			const fade = 0.35 + 0.65 * (p.life / p.maxLife);
-			const [r, g, b] = p.rgb.map((c) => Math.round(c * fade));
-			frame[row] = compositeTuiLine(frame[row]!, `\x1b[38;2;${r};${g};${b}m${p.glyph}\x1b[39m`, col, 1, width);
+			frame[row] = compositeTuiLine(frame[row]!, coloredGlyph(p), col, 1, width);
 		}
 	}
 

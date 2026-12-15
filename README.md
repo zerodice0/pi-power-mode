@@ -1,6 +1,6 @@
 # pi-power-mode
 
-Power Mode for [pi](https://pi.dev)'s input box: typing or deleting makes particles fly from the cursor,
+Power Mode for [pi](https://pi.dev) and [omp](https://github.com/can1357/oh-my-pi): typing or deleting makes particles fly from the cursor,
 like VS Code's Power Mode, and a small dot-art character dances above the box. The effects stay inside the
 editor and the lines above it.
 
@@ -20,6 +20,20 @@ pi install git:github.com/zerodice0/pi-power-mode
 ```
 
 Or try it for one run: `pi -e git:github.com/zerodice0/pi-power-mode`. TUI mode only.
+
+### omp (terminal UI, 19.6.1)
+
+From a checkout, run `npm install`, then `omp -e /absolute/path/to/pi-power-mode`.
+To keep it enabled, add the checkout directory to `extensions` in `~/.omp/agent/config.yml`.
+Use the directory, not `index.ts` (the pi entry point). The two hosts have separate settings:
+omp uses `power-mode.json` in its active agent directory, normally `~/.omp/agent`.
+Use `OMP_POWERMODE_CONFIG` to override this path and `OMP_POWERMODE_RENDER=char|kitty` to select a renderer.
+
+Only shake mode switches to the ruled `pi` shape. Turning shake or Power Mode off restores the configured shape.
+omp still handles editing, Vim, wrapping and completions. It draws a still character when reduced motion is on.
+The terminal painter uses omp's version-specific `term/paint` API; the native Tern surface is not supported.
+On Herdr desktop the extension uses direct Kitty graphics even when omp's own image detection is off.
+Use `OMP_POWERMODE_RENDER=char` if the terminal doesn't display those images. tmux always uses text.
 
 ## Commands
 
@@ -63,10 +77,13 @@ They are covered by the package's MIT license.
 
 `turn_end` also fires for every tool-calling turn, so the jump waits for `agent_settled`, which is pi's final
 end-of-run event. An aborted run (Escape) goes straight to idle.
+In omp the jump waits for `agent_end` with no continuation or pending background work.
 
-The character uses one blank line above the editor on both 9x18 and 18x36 px cells. Other cell sizes may
-need more room. It stands on the editor's top border line, centred over the cursor column, and is kept
-inside the screen. When the character is not shown, the blank area stays one line.
+In omp, the character uses one line above the editor even at small remote font sizes. Particles get
+a separate line above it so they can animate without resending its image. In pi, the character uses
+one line on 9x18 and 18x36 px cells and may need more room on smaller cells. The character follows
+the cursor column and stays inside the screen. With the character off, both hosts reserve one line
+for particles.
 
 ### Your own image
 
