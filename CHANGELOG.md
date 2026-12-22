@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0] - 2026-12-22
 
 - omp: typing no longer makes omp redraw its screen for every particle frame. kitty and Ghostty 1.4 or newer play the particles and the character themselves. herdr 0.9.5 or newer gets small position updates instead of the same pixels again. The optional border shake still redraws while it runs. At 12 keys per second, the CPU time Power Mode adds per key fell about 20 times in kitty and 2.4 times in herdr, with at least as many dots and picture changes as before.
 - omp: `OMP_POWERMODE_PLAYBACK=animate|crop|repaint` overrides how the pictures are played.
