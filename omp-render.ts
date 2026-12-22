@@ -5,13 +5,14 @@ import { detectTerminal } from "@oh-my-pi/pi-tui/driver/caps/detect";
 import { type Block, type Painter, defineRolePainter, painterFor } from "@oh-my-pi/pi-tui/term/paint";
 import { pieces, sliceCells } from "@oh-my-pi/pi-tui/text/width";
 import type { CharacterController } from "./character-controller.ts";
+import { CharacterImages } from "./character-image.ts";
 import type { PowerModeConfig } from "./config.ts";
 import { drawDotImage, type DotCursor } from "./dots.ts";
-import { encodePng, encodePngScanlines, kittyImageSequence } from "./kitty.ts";
+import { GlyphRows } from "./glyph-row.ts";
+import { kittyImageSequence } from "./kitty.ts";
 import { characterLayout, ompDrawingCell, placeSprite } from "./layout.ts";
-import { advance, burst, coloredGlyph, frameMs, type Particle } from "./particles.ts";
+import { advance, burst, frameMs, type Particle } from "./particles.ts";
 import { SHAKE_MARGIN, shakeInnerWidth, shakeSequence } from "./shake.ts";
-import { paste } from "./sprite.ts";
 
 function useKitty(): boolean {
 	const env = process.env;
@@ -22,41 +23,15 @@ function useKitty(): boolean {
 	return detectTerminal(env, { platform: process.platform }).capabilities.images === "kitty";
 }
 
-// Edit only whole, unoccupied cells. Never splice an ANSI sequence or half a wide grapheme.
-function drawGlyphs(rows: string[], width: number, bottom: number, cursor: DotCursor, particles: readonly Particle[]) {
-	const byRow = new Map<number, Map<number, Particle>>();
-	for (const p of particles) {
-		const y = Math.round(p.y), x = Math.round(p.x);
-		if (y < 0 || y > bottom || x < 0 || x >= width) continue;
-		if (y === cursor.row && x >= cursor.col && x < cursor.col + cursor.width) continue;
-		let cells = byRow.get(y);
-		if (!cells) byRow.set(y, cells = new Map());
-		cells.set(x, p);
-	}
-	for (const [y, cells] of byRow) {
-		let col = 0, line = "";
-		for (const part of pieces(rows[y]!)) {
-			const p = part.width === 1 && (part.text === " " || part.text === "─") && cells.get(col);
-			line += p ? coloredGlyph(p) : part.text;
-			col += part.width;
-		}
-		for (; col < width; col++) {
-			const p = cells.get(col);
-			line += p ? coloredGlyph(p) : " ";
-		}
-		rows[y] = line;
-	}
-}
-
 // One stable id per layer. Keep the character on a different diff row from the changing dots.
 class Layer {
 	readonly id = randomInt(0x1000000, 0x7fffffff);
 	private readonly deletion = `\x1b_Ga=d,d=I,i=${this.id},q=2;\x1b\\`;
 	private placed = false;
 
-	place(png: Buffer, col: number, cols: number, rows: number) {
+	place(sequence: string, col: number) {
 		this.placed = true;
-		return `${this.deletion}\x1b[${col + 1}G${kittyImageSequence(png, this.id, cols, rows)}`;
+		return `${this.deletion}\x1b[${col + 1}G${sequence}`;
 	}
 
 	clear() {
@@ -71,6 +46,8 @@ export function attachEffects(
 ) {
 	const pixels = useKitty();
 	const character = new Layer(), dots = new Layer();
+	const characterImages = new CharacterImages(character.id);
+	const glyphRows = new GlyphRows(pieces, "horizontal");
 	const revision = signal(0);
 	const repaint = () => revision.update(n => n + 1);
 	const particles: Particle[] = [];
@@ -78,7 +55,6 @@ export function attachEffects(
 	let timer: NodeJS.Timeout | undefined;
 	let previous: string | undefined;
 	let offsets: number[] = [];
-	let cached: { key: string; sequence: string } | undefined;
 	let active = true;
 
 	function pause() {
@@ -119,7 +95,6 @@ export function attachEffects(
 		const caret = block.cursor;
 		if (!caret || caret.col >= width || caret.row + sky > bottom) {
 			pause();
-			cached = undefined;
 			rows[0] = dots.clear() + character.clear();
 			return { ...block, rows, cursor: caret && { ...caret, row: caret.row + sky } };
 		}
@@ -137,24 +112,16 @@ export function attachEffects(
 			const placed = placeSprite(layout, sprite, lift, cursor.col, cursor.width, width);
 			if (placed) {
 				if (!reduced) controller.shown(pose, repaint);
-				const key = [controller.generation, pose.state, pose.frame, layout.cellW, layout.cellH, placed.col, placed.x, placed.y, placed.cols].join(":");
-				if (cached?.key !== key) {
-					const rgba = paste(placed.imageWidth, layout.imageHeight, sprite, placed.x, placed.y);
-					const png = encodePng(placed.imageWidth, layout.imageHeight, rgba);
-					cached = { key, sequence: character.place(png, placed.col, placed.cols, layout.imageRows) };
-				}
-				spriteSequence = cached.sequence;
+				const sequence = characterImages.get(controller.generation, pose, layout, sprite, placed);
+				spriteSequence = character.place(sequence, placed.col);
 			}
 		}
-		if (!spriteSequence) {
-			controller.hidden();
-			cached = undefined;
-		}
+		if (!spriteSequence) controller.hidden();
 		const image = size && particles.length ? drawDotImage(particles, size.widthPx, size.heightPx, width, bottom + 1, cursor) : undefined;
-		rows[0] = image ? dots.place(encodePngScanlines(image.width, image.height, image.scanlines), image.col, image.cols, image.rows) : dots.clear();
+		rows[0] = image ? dots.place(kittyImageSequence(image.png, dots.id, image.cols, image.rows), image.col) : dots.clear();
 		if (spriteSequence) rows[1] = spriteSequence;
 		else rows[0] += character.clear();
-		if (!size && particles.length) drawGlyphs(rows, width, bottom, cursor, particles);
+		if (!size && particles.length) glyphRows.draw(rows, width, bottom, cursor, particles);
 		return { ...block, rows, cursor: { row: cursor.row, col: cursor.col } };
 	}
 

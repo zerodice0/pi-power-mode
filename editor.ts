@@ -3,7 +3,6 @@ import {
 	CURSOR_MARKER,
 	type TuiMouseEvent,
 	allocateImageId,
-	compositeTuiLine,
 	deleteKittyImage,
 	getCapabilities,
 	getCellDimensions,
@@ -12,17 +11,16 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { CharacterController } from "./character-controller.ts";
+import { CharacterImages } from "./character-image.ts";
 import { drawDotImage } from "./dots.ts";
-import { advance, burst, coloredGlyph, FRAME_MS, frameMs, type Particle } from "./particles.ts";
-import { encodePng, encodePngScanlines, kittyImageSequence } from "./kitty.ts";
+import { GlyphRows } from "./glyph-row.ts";
+import { advance, burst, FRAME_MS, frameMs, type Particle } from "./particles.ts";
+import { kittyImageSequence } from "./kitty.ts";
 import { type CharacterLayout, characterLayout, placeSprite, validCellSize } from "./layout.ts";
 import { SHAKE_MARGIN, shakeInnerWidth, shakeRows, shakeSequence } from "./shake.ts";
-import { paste } from "./sprite.ts";
 
 // Blank row above the editor so particles have somewhere to fly into. The character layout may reserve more.
 const SKY_ROWS = 1;
-// Encoded character images kept per editor (poses times positions).
-const CHARACTER_CACHE_SIZE = 64;
 // Timer frames without an editor render before waiting bursts are dropped, on both paths.
 const MAX_FRAMES_WITHOUT_RENDER = 6;
 type DirectFrame = { lines: string[]; width: number; height: number };
@@ -43,14 +41,11 @@ function editorBox(box: LayoutBox, editor: PowerEditor): LayoutBox | undefined {
 	return undefined;
 }
 
-// Particles may cover blank cells and the editor border, but never typed text.
-function isFreeCell(line: string, col: number): boolean {
-	const cell = stripTerminalSequences(sliceByColumn(line, col, 1));
-	// Slicing at the right half of a two-column character (Hangul, CJK, emoji) returns "", but the cell is taken.
-	if (cell === "") return col >= visibleWidth(line);
-	if (cell === " ") return true;
-	const code = cell.codePointAt(0)!;
-	return code >= 0x2500 && code <= 0x257f;
+let graphemes: Intl.Segmenter | undefined;
+
+function* splitGlyphs(line: string) {
+	graphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+	for (const { segment: text } of graphemes.segment(line)) yield { text, width: visibleWidth(text) };
 }
 
 // ---- Kitty pixel path ----
@@ -74,6 +69,12 @@ export class PowerEditor extends CustomEditor {
 	private particles: Particle[] = [];
 	private timer?: ReturnType<typeof setInterval>;
 	private directFrame?: DirectFrame;
+	private comparedHostLine?: string;
+	private comparedEditorLine?: string;
+	private comparedLinesMatch = false;
+	private readonly glyphRows = new GlyphRows(splitGlyphs, "all");
+	// On the glyph path, reuse cursor geometry for a byte-for-byte identical row.
+	private cursorLine?: string;
 	// Cursor cell in the last rendered frame, in frame coordinates (row 0 is the first sky row).
 	private cursorRow = -1;
 	private cursorCol = -1;
@@ -92,8 +93,7 @@ export class PowerEditor extends CustomEditor {
 	// The character has its own image id, so particles and character never replace each other.
 	private characterImageId = allocateImageId();
 	private characterShown = false;
-	private characterImages = new Map<string, string>();
-	private characterGeneration = -1;
+	private readonly characterImages = new CharacterImages(this.characterImageId);
 	// Blank lines above the editor in the last render (the character layout's skyRows, or SKY_ROWS).
 	private skyRows = SKY_ROWS;
 	// Shake: border offsets still to show (one per frame) and the offset of the current frame.
@@ -237,8 +237,14 @@ export class PowerEditor extends CustomEditor {
 		if (tui.mode === "regular" && tui.hardwareCursorRow !== undefined && tui.previousViewportTop !== undefined && tui.previousLines) {
 			const origin = tui.hardwareCursorRow - this.cursorRow;
 			const cursorLine = tui.previousLines[tui.hardwareCursorRow];
-			if (origin < tui.previousViewportTop || cursorLine === undefined
-				|| stripTerminalSequences(cursorLine) !== stripTerminalSequences(lines[this.cursorRow]!)) return 0;
+			if (origin < tui.previousViewportTop || cursorLine === undefined) return 0;
+			const source = lines[this.cursorRow]!;
+			if (cursorLine !== this.comparedHostLine || source !== this.comparedEditorLine) {
+				this.comparedHostLine = cursorLine;
+				this.comparedEditorLine = source;
+				this.comparedLinesMatch = stripTerminalSequences(cursorLine) === stripTerminalSequences(source);
+			}
+			if (!this.comparedLinesMatch) return 0;
 			return Math.min(lines.length, tui.previousViewportTop + height - origin, tui.previousLines.length - origin);
 		}
 		return 0;
@@ -266,21 +272,6 @@ export class PowerEditor extends CustomEditor {
 		this.dotsSentThisFrame = true;
 	}
 
-	private isCursorCell(row: number, col: number): boolean {
-		return row === this.cursorRow && col >= this.cursorCol && col < this.cursorCol + this.cursorWidth;
-	}
-
-	private drawGlyphs(frame: string[], width: number): void {
-		for (const p of this.particles) {
-			const row = Math.round(p.y);
-			const col = Math.round(p.x);
-			if (row < 0 || row >= frame.length || col < 0 || col >= width) continue;
-			if (this.isCursorCell(row, col)) continue;
-			if (!isFreeCell(frame[row]!, col)) continue;
-			frame[row] = compositeTuiLine(frame[row]!, coloredGlyph(p), col, 1, width);
-		}
-	}
-
 	// Draws particles as pixel dots in one transparent PNG that hangs from the sky row and covers
 	// only the bounding box of the dots, so the PNG stays small. The cursor cell is never painted.
 	// The negative z-index keeps typed text above the dots.
@@ -289,12 +280,12 @@ export class PowerEditor extends CustomEditor {
 		if (!cell) return undefined;
 		const image = drawDotImage(this.particles, cell.widthPx, cell.heightPx, width, height, { row: this.cursorRow, col: this.cursorCol, width: this.cursorWidth });
 		if (!image) return undefined;
-		return { col: image.col, sequence: kittyImageSequence(encodePngScanlines(image.width, image.height, image.scanlines), this.imageId, image.cols, image.rows) };
+		return { col: image.col, sequence: kittyImageSequence(image.png, this.imageId, image.cols, image.rows) };
 	}
 
 	// The character: one transparent PNG that covers the blank lines and the editor's top border row. It stands on
-	// the border line, centred over the cursor cell and kept inside the screen. The PNG is cached per pose and
-	// position because it only changes when the pose or the cursor moves.
+	// the border line, centred over the cursor cell and kept inside the screen. Only the placement command
+	// changes when the cursor moves but the sprite's position within its cell box stays the same.
 	private drawCharacter(layout: CharacterLayout, width: number): { col: number; sequence: string } | undefined {
 		const controller = this.controller!;
 		const character = controller.character!;
@@ -309,19 +300,7 @@ export class PowerEditor extends CustomEditor {
 		}
 		// Only a character that was really placed keeps the animation timer running.
 		controller.shown(pose, () => this.tui.requestRender());
-		if (this.characterGeneration !== controller.generation) {
-			this.characterImages.clear();
-			this.characterGeneration = controller.generation;
-		}
-		const key = [pose.state, pose.frame, layout.scale, layout.cellW, layout.cellH, sprite.width, sprite.height, placed.cols, placed.x, placed.y].join(":");
-		let sequence = this.characterImages.get(key);
-		if (sequence === undefined) {
-			const rgba = paste(placed.imageWidth, layout.imageHeight, sprite, placed.x, placed.y);
-			sequence = kittyImageSequence(encodePng(placed.imageWidth, layout.imageHeight, rgba), this.characterImageId, placed.cols, layout.imageRows);
-			if (this.characterImages.size >= CHARACTER_CACHE_SIZE) this.characterImages.delete(this.characterImages.keys().next().value!);
-			this.characterImages.set(key, sequence);
-		}
-		return { col: placed.col, sequence };
+		return { col: placed.col, sequence: this.characterImages.get(controller.generation, pose, layout, sprite, placed) };
 	}
 
 	// The editor's own rows. With shake on it is drawn narrower and only the top and bottom border rows get the
@@ -360,11 +339,15 @@ export class PowerEditor extends CustomEditor {
 
 		this.cursorRow = -1;
 		for (let row = this.skyRows; row < frame.length; row++) {
-			const idx = frame[row]!.indexOf(CURSOR_MARKER);
+			const line = frame[row]!;
+			const idx = line.indexOf(CURSOR_MARKER);
 			if (idx >= 0) {
 				this.cursorRow = row;
-				this.cursorCol = visibleWidth(frame[row]!.slice(0, idx));
-				this.cursorWidth = Math.max(1, visibleWidth(stripTerminalSequences(sliceByColumn(frame[row]!, this.cursorCol, 1))));
+				if (kitty || line !== this.cursorLine) {
+					this.cursorLine = line;
+					this.cursorCol = visibleWidth(line.slice(0, idx));
+					this.cursorWidth = Math.max(1, visibleWidth(stripTerminalSequences(sliceByColumn(line, this.cursorCol, 1))));
+				}
 				break;
 			}
 		}
@@ -372,7 +355,10 @@ export class PowerEditor extends CustomEditor {
 		if (this.cursorRow >= 0) this.spawn();
 		else this.pendingBursts = 0;
 
-		if (!kitty) this.drawGlyphs(frame, width);
+		if (!kitty && this.particles.length) {
+			this.glyphRows.draw(frame, width, frame.length - 1,
+				{ row: this.cursorRow, col: this.cursorCol, width: this.cursorWidth }, this.particles);
+		}
 		// Frame line 0 carries only the character image; dots do not participate in pi's image redraws.
 		const character = layout ? this.drawCharacter(layout, width) : undefined;
 		if (character) frame[0] = `\x1b[${character.col + 1}G${character.sequence}`;

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
 import webpmux from "node-webpmux";
 import { CharacterController } from "../character-controller.ts";
 import { BUILTIN_NAMES, DOT_GRID, STATE_NAMES, builtinCharacter, customCharacter, dotMapFrame, loadDotMap } from "../character.ts";
@@ -78,6 +79,7 @@ test("scaleNearest repeats pixels and boxResize averages with alpha", () => {
 	assert.equal(big.width, 6);
 	assert.deepEqual([...big.rgba.subarray(8, 12)], [255, 0, 0, 255]);
 	assert.deepEqual([...big.rgba.subarray(12, 16)], [0, 0, 255, 255]);
+	assert.deepEqual(big.rgba.subarray(24, 48), big.rgba.subarray(0, 24));
 	const half = { width: 2, height: 1, rgba: new Uint8Array([200, 100, 50, 255, 0, 0, 0, 0]) };
 	const one = boxResize(half, 1, 1);
 	// A transparent neighbour lowers the alpha but does not darken the colour.
@@ -92,10 +94,11 @@ test("fitWithin enlarges by whole numbers and shrinks keeping the aspect ratio",
 	assert.deepEqual([fitWithin(wide, 20, 20).width, fitWithin(wide, 20, 20).height], [20, 10]);
 });
 
-test("paste clips what lies outside the canvas", () => {
-	const dot = { width: 2, height: 2, rgba: new Uint8Array(16).fill(255) };
-	const out = paste(3, 3, dot, 2, 2);
-	assert.equal(out.filter((v, i) => i % 4 === 3 && v === 255).length, 1);
+test("paste clips outside the canvas without shifting the remaining pixels", () => {
+	const dot = { width: 2, height: 2, rgba: Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) };
+	assert.deepEqual([...paste(2, 1, dot, -1, -1)], [13, 14, 15, 16, 0, 0, 0, 0]);
+	assert.deepEqual([...paste(2, 1, dot, 1, 0)], [0, 0, 0, 0, 1, 2, 3, 4]);
+	assert.deepEqual([...paste(1, 1, dot, -2, 0)], [0, 0, 0, 0]);
 });
 
 // ---- custom images ----
@@ -406,7 +409,16 @@ test("a lift raises the sprite but never above the image", () => {
 
 // ---- animated WebP with partial frames ----
 
-type PartialFrame = { width: number; height: number; color: [number, number, number]; x: number; y: number; dispose?: boolean };
+type PartialFrame = {
+	width: number;
+	height: number;
+	color: [number, number, number];
+	x: number;
+	y: number;
+	alpha?: number;
+	blend?: boolean;
+	dispose?: boolean;
+};
 
 /** An animated WebP assembled by hand. `x` and `y` are real pixel offsets (the file stores them halved). */
 async function buildWebp(canvas: number, frames: PartialFrame[]): Promise<Buffer> {
@@ -415,10 +427,10 @@ async function buildWebp(canvas: number, frames: PartialFrame[]): Promise<Buffer
 	const parts = [];
 	for (const f of frames) {
 		const rgba = Buffer.alloc(f.width * f.height * 4);
-		for (let i = 0; i < f.width * f.height; i++) rgba.set([...f.color, 255], i * 4);
+		for (let i = 0; i < f.width * f.height; i++) rgba.set([...f.color, f.alpha ?? 255], i * 4);
 		const img = await Image.getEmptyImage();
 		await img.setImageData(rgba, { width: f.width, height: f.height, lossless: 9, exact: true });
-		parts.push({ img, x: f.x / 2, y: f.y / 2, delay: 100, blend: false, dispose: f.dispose ?? false });
+		parts.push({ img, x: f.x / 2, y: f.y / 2, delay: 100, blend: f.blend ?? false, dispose: f.dispose ?? false });
 	}
 	return Image.save(null, { width: canvas, height: canvas, frames: parts });
 }
@@ -454,6 +466,18 @@ test("an animated WebP with partial frames is composed at twice the offsets node
 	assert.deepEqual(pixel(f3, 10, 6), [0, 0, 255, 255]);
 });
 
+test("blending animated WebP rounds color and alpha instead of truncating", async () => {
+	const buf = await buildWebp(4, [
+		{ width: 4, height: 4, color: [3, 3, 3], x: 0, y: 0 },
+		{ width: 2, height: 2, color: [3, 3, 3], alpha: 127, x: 2, y: 2 },
+		{ width: 4, height: 4, color: [3, 3, 3], alpha: 5, x: 0, y: 0, blend: true },
+	]);
+	const { frames } = await decodeImage(buf);
+	// The same color stays at 3 over an opaque pixel; over 127 alpha, the new alpha is about 129.51.
+	assert.deepEqual(pixel(frames[2]!, 0, 0), [3, 3, 3, 255]);
+	assert.deepEqual(pixel(frames[2]!, 2, 2), [3, 3, 3, 130]);
+});
+
 test("an animated WebP whose frame lies outside the canvas is refused", async () => {
 	const buf = await buildWebp(32, [
 		{ width: 32, height: 32, color: [255, 0, 0], x: 0, y: 0 },
@@ -462,22 +486,56 @@ test("an animated WebP whose frame lies outside the canvas is refused", async ()
 	await assert.rejects(decodeImage(buf), /frame 2 lies outside the 32x32 canvas/);
 });
 
-test("an APNG with more frame control chunks than its header declares is refused", async () => {
-	const chunk = (type: string, data: Buffer) => {
-		const out = Buffer.alloc(12 + data.length);
-		out.writeUInt32BE(data.length, 0);
-		out.write(type, 4, "ascii");
-		data.copy(out, 8);
-		return out;
+function pngChunk(type: string, data: Buffer): Buffer {
+	const out = Buffer.alloc(12 + data.length);
+	out.writeUInt32BE(data.length, 0);
+	out.write(type, 4, "ascii");
+	data.copy(out, 8);
+	return out;
+}
+
+test("APNG PREVIOUS restores the canvas after the preceding frame's BACKGROUND disposal", async () => {
+	const ihdr = Buffer.alloc(13);
+	ihdr.writeUInt32BE(2, 0);
+	ihdr.writeUInt32BE(1, 4);
+	ihdr.set([8, 6], 8);
+	const actl = Buffer.alloc(8);
+	actl.writeUInt32BE(3, 0);
+	const parts = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), pngChunk("IHDR", ihdr), pngChunk("acTL", actl)];
+	let seq = 0;
+	const add = (width: number, dispose: number, pixels: number[]) => {
+		const control = Buffer.alloc(26);
+		control.writeUInt32BE(seq++, 0);
+		control.writeUInt32BE(width, 4);
+		control.writeUInt32BE(1, 8);
+		control[24] = dispose;
+		parts.push(pngChunk("fcTL", control));
+		const data = deflateSync(Buffer.from([0, ...pixels]));
+		if (seq === 1) parts.push(pngChunk("IDAT", data));
+		else {
+			const prefix = Buffer.alloc(4);
+			prefix.writeUInt32BE(seq++, 0);
+			parts.push(pngChunk("fdAT", Buffer.concat([prefix, data])));
+		}
 	};
+	add(2, 1, [255, 0, 0, 255, 255, 0, 0, 255]);
+	add(1, 2, [0, 255, 0, 255]);
+	add(1, 0, [0, 0, 255, 255]);
+	parts.push(pngChunk("IEND", Buffer.alloc(0)));
+	const { frames } = await decodeImage(Buffer.concat(parts));
+	assert.deepEqual(pixel(frames[2]!, 0, 0), [0, 0, 255, 255]);
+	assert.deepEqual(pixel(frames[2]!, 1, 0), [0, 0, 0, 0]);
+});
+
+test("an APNG with more frame control chunks than its header declares is refused", async () => {
 	const ihdr = Buffer.alloc(13);
 	ihdr.writeUInt32BE(8, 0);
 	ihdr.writeUInt32BE(8, 4);
 	const actl = Buffer.alloc(8);
 	actl.writeUInt32BE(1, 0);
-	const parts = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("acTL", actl)];
-	for (let i = 0; i < LIMITS.frames + 1; i++) parts.push(chunk("fcTL", Buffer.alloc(26)));
-	parts.push(chunk("IDAT", Buffer.alloc(0)), chunk("IEND", Buffer.alloc(0)));
+	const parts = [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), pngChunk("IHDR", ihdr), pngChunk("acTL", actl)];
+	for (let i = 0; i < LIMITS.frames + 1; i++) parts.push(pngChunk("fcTL", Buffer.alloc(26)));
+	parts.push(pngChunk("IDAT", Buffer.alloc(0)), pngChunk("IEND", Buffer.alloc(0)));
 	await assert.rejects(decodeImage(Buffer.concat(parts)), /too many frames/);
 });
 

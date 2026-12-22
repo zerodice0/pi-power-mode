@@ -15,7 +15,6 @@ import { isAbsolute, resolve } from "node:path";
 import { CharacterController } from "./character-controller.ts";
 import { BUILTIN_NAMES, type Character, builtinCharacter, customCharacter, isBuiltinName } from "./character.ts";
 import { CHARACTER_OFF, DEFAULT_CHARACTER_NAME, loadConfig, saveConfig } from "./config.ts";
-import { loadImageFile } from "./custom-image.ts";
 import { Latest, safeText } from "./safe-text.ts";
 
 const USAGE = "Usage: /powermode [on|off|status] | /powermode shake [on|off] | /powermode character [kidori|bun|boxbot|jelly|default|off|<image file>]";
@@ -29,6 +28,9 @@ function expandPath(input: string, cwd: string): string {
 async function resolveCharacter(value: string, signal?: AbortSignal): Promise<Character | undefined> {
 	if (value === CHARACTER_OFF) return undefined;
 	if (isBuiltinName(value)) return builtinCharacter(value);
+	// A static import would load all three decoders even for sessions that use only built-in characters.
+	const { loadImageFile } = await import("./custom-image.ts");
+	signal?.throwIfAborted();
 	return customCharacter(value, await loadImageFile(value, signal));
 }
 

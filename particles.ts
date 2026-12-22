@@ -51,5 +51,6 @@ export function advance(particles: Particle[], elapsedMs: number): void {
 
 export function coloredGlyph(p: Particle): string {
 	const fade = 0.35 + 0.65 * (p.life / p.maxLife);
-	return `\x1b[38;2;${p.rgb.map(c => Math.round(c * fade)).join(";")}m${p.glyph}\x1b[39m`;
+	const rgb = p.rgb;
+	return `\x1b[38;2;${Math.round(rgb[0] * fade)};${Math.round(rgb[1] * fade)};${Math.round(rgb[2] * fade)}m${p.glyph}\x1b[39m`;
 }

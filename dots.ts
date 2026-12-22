@@ -1,5 +1,6 @@
 // Pure layout and drawing of the particle dots, so that the editor only decides when to draw.
 import { MAX_PNG_PIXELS } from "./kitty.ts";
+import { finishPng, pixels, skip, startPng } from "./sparse-png.ts";
 
 /** Dots are 3..6 px wide for an 18 px tall cell (scaled for other cell sizes); the largest sets the image margin. */
 export const DOT_MIN_PX = 3;
@@ -17,9 +18,105 @@ export type DotImage = {
 	rows: number;
 	width: number;
 	height: number;
-	/** PNG scanlines: every row is a zero filter byte followed by `width` RGBA pixels, ready for deflate. */
-	scanlines: Uint8Array;
+	/** RGBA PNG in a shared buffer: use it before the next call. */
+	png: Buffer;
 };
+
+type Dot = {
+	cx: number; y: number; size: number; r: number; g: number; b: number; a: number;
+};
+
+// Reused between frames, so a tick allocates next to nothing.
+const dots: Dot[] = [];
+/** First run of every pixel row, or -1. */
+let heads = new Int32Array(256);
+let tails = new Int32Array(256);
+// A run is one dot's painted pixels on one row; the runs of a row form a list sorted by start.
+let runNext = new Int32Array(1024);
+let runStart = new Int32Array(1024);
+let runEnd = new Int32Array(1024);
+let runDot = new Int32Array(1024);
+let runs = 0;
+// Newest dot and highest alpha packed per pixel, allocated only for overlapping runs.
+let overlap = new Uint32Array(128);
+
+function addRun(row: number, start: number, end: number, dot: number): void {
+	if (start >= end) return;
+	if (runs === runNext.length) {
+		const grow = (old: Int32Array<ArrayBuffer>) => {
+			const bigger = new Int32Array(old.length * 2);
+			bigger.set(old);
+			return bigger;
+		};
+		runNext = grow(runNext);
+		runStart = grow(runStart);
+		runEnd = grow(runEnd);
+		runDot = grow(runDot);
+	}
+	const run = runs++;
+	runStart[run] = start;
+	runEnd[run] = end;
+	runDot[run] = dot;
+	let before = -1;
+	let next = heads[row]!;
+	if (next < 0 || runStart[tails[row]!]! <= start) {
+		if (next < 0) heads[row] = run;
+		else runNext[tails[row]!] = run;
+		tails[row] = run;
+		runNext[run] = -1;
+		return;
+	}
+	while (next >= 0 && runStart[next]! < start) {
+		before = next;
+		next = runNext[next]!;
+	}
+	runNext[run] = next;
+	if (before < 0) heads[row] = run;
+	else runNext[before] = run;
+}
+
+/** Two intersecting runs have at most three segments and need no per-pixel work. */
+function paintPair(first: number, second: number, start: number, firstEnd: number, secondEnd: number): void {
+	const a = runDot[first]!;
+	const b = runDot[second]!;
+	const p = dots[a]!;
+	const q = dots[b]!;
+	const middle = a > b ? p : q;
+	const alpha = Math.max(p.a, q.a);
+	const right = firstEnd > secondEnd ? p : q;
+	let from = runStart[second]!;
+	let to = Math.min(firstEnd, secondEnd);
+	if (middle === p && alpha === p.a) from = start;
+	if (middle === right && alpha === right.a) to = Math.max(firstEnd, secondEnd);
+	if (from > start) pixels(from - start, p.r, p.g, p.b, p.a);
+	pixels(to - from, middle.r, middle.g, middle.b, alpha);
+	const end = Math.max(firstEnd, secondEnd);
+	if (to < end) pixels(end - to, right.r, right.g, right.b, right.a);
+}
+
+/** Paints the overlapping runs from `first` up to `stop`: the newest dot's color with the highest alpha. */
+function paintOverlap(first: number, stop: number, start: number, end: number): void {
+	const width = end - start;
+	if (overlap.length < width) overlap = new Uint32Array(width);
+	else overlap.fill(0, 0, width);
+	for (let run = first; run !== stop; run = runNext[run]!) {
+		const dot = runDot[run]!;
+		const alpha = dots[dot]!.a;
+		const to = runEnd[run]! - start;
+		for (let x = runStart[run]! - start; x < to; x++) {
+			const old = overlap[x]!;
+			overlap[x] = (Math.max(dot, old >>> 8) << 8) | Math.max(alpha, old & 255);
+		}
+	}
+	for (let x = 0; x < width; ) {
+		const p = overlap[x]!;
+		let to = x + 1;
+		while (to < width && overlap[to] === p) to++;
+		const { r, g, b } = dots[p >>> 8]!;
+		pixels(to - x, r, g, b, p & 255);
+		x = to;
+	}
+}
 
 /**
  * Draws the particles as dots into one transparent image that hangs from the first sky row and covers only the
@@ -39,8 +136,9 @@ export function drawDotImage(
 	// Dot sizes are written for an 18 px tall cell; scale them for HiDPI cells.
 	const unit = ch / 18;
 	const margin = DOT_MAX_PX * unit;
-	type Dot = { cx: number; cy: number; size: number; rgb: [number, number, number]; a: number };
-	const dots: Dot[] = [];
+	let count = 0;
+	let firstY = Infinity;
+	let lastY = 0;
 	let minCol = Infinity;
 	let maxCol = -Infinity;
 	let maxRow = -Infinity;
@@ -51,44 +149,95 @@ export function drawDotImage(
 		const col = Math.floor(cx / cw);
 		const row = Math.floor(cy / ch);
 		if (row < 0 || row >= screenRows || col < 0 || col >= screenCols) continue;
-		dots.push({ cx, cy, size: Math.max(2, Math.round(p.size * unit)), rgb: p.rgb, a: Math.round(255 * (0.35 + 0.65 * (p.life / p.maxLife))) });
+		const dot = (dots[count++] ??= { cx: 0, y: 0, size: 0, r: 0, g: 0, b: 0, a: 0 });
+		dot.cx = cx;
+		dot.size = Math.max(2, Math.round(p.size * unit));
+		dot.y = Math.round(cy - dot.size / 2);
+		firstY = Math.min(firstY, dot.y);
+		lastY = Math.max(lastY, dot.y + dot.size);
+		dot.r = p.rgb[0];
+		dot.g = p.rgb[1];
+		dot.b = p.rgb[2];
+		dot.a = Math.round(255 * (0.35 + 0.65 * (p.life / p.maxLife)));
 		minCol = Math.min(minCol, Math.floor((cx - margin) / cw));
 		maxCol = Math.max(maxCol, Math.floor((cx + margin) / cw));
 		maxRow = Math.max(maxRow, Math.floor((cy + margin) / ch));
 	}
-	if (dots.length === 0) return undefined;
+	if (count === 0) return undefined;
 	const col0 = Math.max(0, minCol);
 	const cols = Math.min(screenCols - 1, maxCol) - col0 + 1;
 	const rows = Math.min(screenRows - 1, maxRow) + 1;
 	if (cols < 1 || rows < 1) return undefined;
 	const w = cols * cw;
 	const h = rows * ch;
-	// Checked before the allocation: the cell size and the terminal size both come from the terminal.
+	// Checked before anything is sized from it: the cell size and the terminal size both come from the terminal.
 	if (!(w * h <= MAX_PNG_PIXELS)) return undefined;
-	const rowBytes = w * 4 + 1;
-	const scanlines = new Uint8Array(h * rowBytes);
+	firstY = Math.max(0, firstY);
+	lastY = Math.min(h, lastY);
+	const pixelRows = lastY - firstY;
+	if (heads.length < pixelRows) {
+		heads = new Int32Array(pixelRows);
+		tails = new Int32Array(pixelRows);
+	}
+	heads.fill(-1, 0, pixelRows);
+	runs = 0;
 	const left = col0 * cw;
-	for (const d of dots) {
-		const x0 = Math.round(d.cx - d.size / 2);
-		const y0 = Math.round(d.cy - d.size / 2);
-		for (let y = Math.max(y0, 0); y < Math.min(y0 + d.size, h); y++) {
-			const cursorRow = Math.floor(y / ch) === cursor.row;
-			for (let x = x0; x < x0 + d.size; x++) {
-				const ix = x - left;
-				if (ix < 0 || ix >= w) continue;
-				if (cursorRow) {
-					const cell = Math.floor(x / cw);
-					if (cell >= cursor.col && cell < cursor.col + cursor.width) continue;
-				}
-				// Round the corners of the larger dots.
-				if (d.size >= 3 && (x === x0 || x === x0 + d.size - 1) && (y === y0 || y === y0 + d.size - 1)) continue;
-				const o = y * rowBytes + 1 + ix * 4;
-				scanlines[o] = d.rgb[0];
-				scanlines[o + 1] = d.rgb[1];
-				scanlines[o + 2] = d.rgb[2];
-				scanlines[o + 3] = Math.max(scanlines[o + 3]!, d.a);
+	const cursorTop = cursor.row * ch;
+	const cursorLeft = cursor.col * cw - left;
+	const cursorRight = cursorLeft + cursor.width * cw;
+	for (let i = 0; i < count; i++) {
+		const { cx, y: y0, size } = dots[i]!;
+		const x0 = Math.round(cx - size / 2) - left;
+		const top = Math.max(y0, 0);
+		const bottom = Math.min(y0 + size, h);
+		for (let y = top; y < bottom; y++) {
+			// Round the corners of the larger dots.
+			const inset = size >= 3 && (y === y0 || y === y0 + size - 1) ? 1 : 0;
+			const start = Math.max(x0 + inset, 0);
+			const end = Math.min(x0 + size - inset, w);
+			if (y >= cursorTop && y < cursorTop + ch && start < cursorRight && end > cursorLeft) {
+				addRun(y - firstY, start, Math.min(end, cursorLeft), i);
+				addRun(y - firstY, Math.max(start, cursorRight), end, i);
+			} else {
+				addRun(y - firstY, start, end, i);
 			}
 		}
 	}
-	return { col: col0, cols, rows, width: w, height: h, scanlines };
+
+	startPng(w, h, runs);
+	const stride = w * 4 + 1;
+	skip(firstY * stride);
+	for (let y = 0; y < pixelRows; y++) {
+		skip(1); // no scanline filter
+		let x = 0;
+		for (let run = heads[y]!; run >= 0; ) {
+			const start = runStart[run]!;
+			let end = runEnd[run]!;
+			let next = runNext[run]!;
+			skip((start - x) * 4);
+			if (next >= 0 && runStart[next]! < end) {
+				const after = runNext[next]!;
+				const secondEnd = runEnd[next]!;
+				if (after < 0 || runStart[after]! >= Math.max(end, secondEnd)) {
+					paintPair(run, next, start, end, secondEnd);
+					end = Math.max(end, secondEnd);
+					next = after;
+				} else {
+					do {
+						end = Math.max(end, runEnd[next]!);
+						next = runNext[next]!;
+					} while (next >= 0 && runStart[next]! < end);
+					paintOverlap(run, next, start, end);
+				}
+			} else {
+				const { r, g, b, a } = dots[runDot[run]!]!;
+				pixels(end - start, r, g, b, a);
+			}
+			x = end;
+			run = next;
+		}
+		skip((w - x) * 4);
+	}
+	skip((h - lastY) * stride);
+	return { col: col0, cols, rows, width: w, height: h, png: finishPng() };
 }

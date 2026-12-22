@@ -34,40 +34,50 @@ export type Character = {
 	render(pose: CharacterPose, scale: number): { sprite: Sprite; lift: number };
 };
 
-function parseColor(value: string): [number, number, number] {
+function parseColor(value: string): number {
 	const m = /^#([0-9a-fA-F]{6})$/.exec(value);
 	if (!m) throw new Error(`bad palette color ${JSON.stringify(value)}`);
-	const n = Number.parseInt(m[1]!, 16);
-	return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+	return (Number.parseInt(m[1]!, 16) << 8) | 255;
 }
 
-/** Turns palette-key rows into RGBA. Throws on a wrong size or an unknown palette key. */
-export function dotMapFrame(rows: readonly string[], palette: Readonly<Record<string, string>>, size: number): Sprite {
+function decodeDotMapFrame(
+	rows: readonly string[], palette: Readonly<Record<string, string>>, size: number, colors: Record<string, number>,
+): Sprite {
 	if (rows.length !== size) throw new Error(`expected ${size} rows, got ${rows.length}`);
 	const rgba = new Uint8Array(size * size * 4);
+	const pixels = new DataView(rgba.buffer);
 	for (let y = 0; y < size; y++) {
 		const row = rows[y]!;
 		if (row.length !== size) throw new Error(`row ${y} has ${row.length} columns, expected ${size}`);
 		for (let x = 0; x < size; x++) {
 			const key = row[x]!;
 			if (key === ".") continue;
-			const hex = palette[key];
-			if (hex === undefined) throw new Error(`unknown palette key ${JSON.stringify(key)} at row ${y}`);
-			const [r, g, b] = parseColor(hex);
-			rgba.set([r, g, b, 255], (y * size + x) * 4);
+			let color = colors[key];
+			if (color === undefined) {
+				const hex = palette[key];
+				if (hex === undefined) throw new Error(`unknown palette key ${JSON.stringify(key)} at row ${y}`);
+				colors[key] = color = parseColor(hex);
+			}
+			pixels.setUint32((y * size + x) * 4, color);
 		}
 	}
 	return { width: size, height: size, rgba };
 }
 
+/** Turns palette-key rows into RGBA. Throws on a wrong size or an unknown palette key. */
+export function dotMapFrame(rows: readonly string[], palette: Readonly<Record<string, string>>, size: number): Sprite {
+	return decodeDotMapFrame(rows, palette, size, Object.create(null));
+}
+
 export function loadDotMap(map: DotMap): Character {
 	const states = {} as Record<StateName, Sprite[]>;
+	const colors: Record<string, number> = Object.create(null);
 	for (const state of STATE_NAMES) {
 		const frames = map.states[state];
 		if (!frames || frames.length !== DOTMAP_TIMINGS[state].delays.length) {
 			throw new Error(`${map.name}: ${state} needs ${DOTMAP_TIMINGS[state].delays.length} frames`);
 		}
-		states[state] = frames.map((rows) => dotMapFrame(rows, map.palette, map.size));
+		states[state] = frames.map((rows) => decodeDotMapFrame(rows, map.palette, map.size, colors));
 	}
 	const cache = new Map<string, Sprite>();
 	return {

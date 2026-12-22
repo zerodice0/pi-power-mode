@@ -26,6 +26,7 @@ const KEEP_SIDE = 160;
 const SHORT_DELAY_MS = 10;
 const DEFAULT_DELAY_MS = 100;
 const MIN_DELAY_MS = 40;
+const GIF_INTERLACE = [[0, 8], [4, 8], [2, 4], [1, 2]] as const;
 
 export class CharacterImageError extends Error {}
 
@@ -78,6 +79,24 @@ function snapshotSprite(canvas: Uint8Array, width: number, height: number): Spri
 	return limitSizeCopy({ width, height, rgba: canvas }, KEEP_SIDE);
 }
 
+function replaceRect(canvas: Uint8Array, start: number, stride: number, patch: Uint8Array, rowBytes: number): void {
+	if (rowBytes === stride) {
+		canvas.set(patch, start);
+		return;
+	}
+	for (let s = 0, p = start; s < patch.length; s += rowBytes, p += stride) {
+		canvas.set(patch.subarray(s, s + rowBytes), p);
+	}
+}
+
+function clearRect(canvas: Uint8Array, start: number, stride: number, rowBytes: number, height: number): void {
+	if (rowBytes === stride) {
+		canvas.fill(0, start, start + stride * height);
+		return;
+	}
+	for (let y = 0, p = start; y < height; y++, p += stride) canvas.fill(0, p, p + rowBytes);
+}
+
 async function decodeGif(buf: Uint8Array, signal?: AbortSignal): Promise<DecodedImage> {
 	// GifReader parses every block, and builds an object for each frame, in its constructor.
 	checkScan(scanGif(buf, LIMITS.frames));
@@ -92,44 +111,55 @@ async function decodeGif(buf: Uint8Array, signal?: AbortSignal): Promise<Decoded
 			throw new CharacterImageError(`frame ${i + 1} lies outside the ${width}x${height} canvas`);
 		}
 	}
-	const canvas = new Uint8Array(width * height * 4);
+	const stride = width * 4;
+	const canvas = new Uint8Array(stride * height);
 	const frames: Sprite[] = [];
 	const delays: number[] = [];
 	let saved: Uint8Array | undefined;
-	// One scratch buffer for every frame. The decoder writes opaque pixels only, so it is cleared before each frame.
-	const patch = new Uint8Array(width * height * 4);
+	let scratch: { patch: Uint8Array; patchPixels: Uint32Array; canvasPixels: Uint32Array } | undefined;
 	for (let i = 0; i < reader.numFrames(); i++) {
 		if (i > 0) await yieldToEventLoop();
 		signal?.throwIfAborted();
-		const info = reader.frameInfo(i);
+		const frame = reader.frameInfo(i);
+		const info = frame as typeof frame & { interlaced: boolean };
 		delays.push(normalizeDelay(info.delay * 10));
 		// Disposal 3 restores the canvas as it was before this frame was drawn.
 		if (info.disposal === 3) {
 			if (!saved) saved = new Uint8Array(canvas.length);
 			saved.set(canvas);
 		}
-		if (i > 0) patch.fill(0);
-		reader.decodeAndBlitFrameRGBA(i, patch);
-		// Only the frame's own rectangle is read. A small interlaced frame can make the decoder write rows beyond
-		// it, and those pixels must not reach the canvas.
+		const start = info.y * stride + info.x * 4;
 		const rowBytes = info.width * 4;
-		for (let y = info.y; y < info.y + info.height; y++) {
-			const start = (y * width + info.x) * 4;
-			const end = start + rowBytes;
-			for (let p = start; p < end; p += 4) {
-				if (patch[p + 3]) {
-					canvas[p] = patch[p]!;
-					canvas[p + 1] = patch[p + 1]!;
-					canvas[p + 2] = patch[p + 2]!;
-					canvas[p + 3] = 255;
+		if (info.interlaced) {
+			// omggif jumps into empty interlace passes on short frames. Decode in file order, then place the rows.
+			if (!scratch) {
+				const patch = new Uint8Array(canvas.length);
+				scratch = { patch, patchPixels: new Uint32Array(patch.buffer), canvasPixels: new Uint32Array(canvas.buffer) };
+			} else {
+				clearRect(scratch.patch, start, stride, rowBytes, info.height);
+			}
+			const { patch, patchPixels, canvasPixels } = scratch;
+			info.interlaced = false;
+			reader.decodeAndBlitFrameRGBA(i, patch);
+			info.interlaced = true;
+			let src = start / 4;
+			for (const [first, step] of GIF_INTERLACE) {
+				for (let y = first; y < info.height; y += step, src += width) {
+					const dest = start / 4 + y * width;
+					for (let x = 0; x < info.width; x++) {
+						const pixel = patchPixels[src + x]!;
+						if (pixel !== 0) canvasPixels[dest + x] = pixel;
+					}
 				}
 			}
+		} else {
+			reader.decodeAndBlitFrameRGBA(i, canvas);
 		}
 		frames.push(snapshotSprite(canvas, width, height));
 		if (info.disposal === 2) {
-			for (let y = info.y; y < info.y + info.height; y++) canvas.fill(0, (y * width + info.x) * 4, (y * width + info.x + info.width) * 4);
-		} else if (info.disposal === 3 && saved) {
-			canvas.set(saved);
+			clearRect(canvas, start, stride, rowBytes, info.height);
+		} else if (info.disposal === 3) {
+			canvas.set(saved!);
 		}
 	}
 	return { frames, delays };
@@ -144,14 +174,60 @@ async function decodePng(buf: Uint8Array, signal?: AbortSignal): Promise<Decoded
 	checkSize(img.width, img.height, Math.max(1, img.frames.length));
 	await yieldToEventLoop();
 	signal?.throwIfAborted();
-	const rgbaFrames = UPNG.toRGBA8(img);
+	const stride = img.width * 4;
+	if (img.frames.length === 0) {
+		const rgba = UPNG.toRGBA8.decodeImage(img.data, img.width, img.height, img);
+		return { frames: [toSprite(rgba, img.width, img.height)], delays: [DEFAULT_DELAY_MS] };
+	}
+	const canvas = new Uint8Array(stride * img.height);
 	const frames: Sprite[] = [];
-	for (let i = 0; i < rgbaFrames.length; i++) {
+	const delays: number[] = [];
+	const alreadyRgba = img.ctype === 6 && img.depth === 8;
+	let saved: Uint8Array | undefined;
+	for (let i = 0; i < img.frames.length; i++) {
 		if (i > 0) await yieldToEventLoop();
 		signal?.throwIfAborted();
-		frames.push(toSprite(new Uint8Array(rgbaFrames[i]!), img.width, img.height));
+		const frame = img.frames[i]!;
+		const { x, y, width, height } = frame.rect;
+		const start = y * stride + x * 4;
+		const rowBytes = width * 4;
+		const patch = alreadyRgba ? frame.data : UPNG.toRGBA8.decodeImage(frame.data, width, height, img);
+		if (frame.dispose === 2) {
+			if (!saved) saved = new Uint8Array(canvas.length);
+			saved.set(canvas);
+		}
+		// readPng pads the first frame to canvas size. Treat it as a replacement, as UPNG did.
+		if (i === 0 || frame.blend === 0) {
+			replaceRect(canvas, start, stride, patch, rowBytes);
+		} else {
+			// Keep UPNG's rounding for APNG OVER; only the fully opaque case is an exact replacement.
+			for (let row = 0, s = 0, dest = start; row < height; row++, dest += stride) {
+				for (let p = dest; p < dest + rowBytes; p += 4, s += 4) {
+					const alpha = patch[s + 3]!;
+					if (alpha === 255) {
+						canvas[p] = patch[s]!;
+						canvas[p + 1] = patch[s + 1]!;
+						canvas[p + 2] = patch[s + 2]!;
+						canvas[p + 3] = 255;
+					} else {
+						const front = alpha * (1 / 255);
+						const back = canvas[p + 3]! * (1 / 255);
+						const remain = 1 - front;
+						const out = front + back * remain;
+						const inv = out === 0 ? 0 : 1 / out;
+						for (let c = 0; c < 3; c++) canvas[p + c] = (patch[s + c]! * front + canvas[p + c]! * back * remain) * inv;
+						canvas[p + 3] = 255 * out;
+					}
+				}
+			}
+		}
+		frames.push(snapshotSprite(canvas, img.width, img.height));
+		delays.push(normalizeDelay(frame.delay));
+		// PREVIOUS restores the canvas before this frame, after the previous frame's own disposal.
+		if (frame.dispose === 1) clearRect(canvas, start, stride, rowBytes, height);
+		else if (frame.dispose === 2) canvas.set(saved!);
 	}
-	return { frames, delays: rgbaFrames.map((_, i) => normalizeDelay(img.frames[i]?.delay)) };
+	return { frames, delays };
 }
 
 let webpReady = false;
@@ -196,42 +272,45 @@ async function decodeWebp(buf: Buffer, signal?: AbortSignal): Promise<DecodedIma
 			throw new CharacterImageError(`frame ${i + 1} header says ${f.width}x${f.height} but its image data is ${coded.width}x${coded.height}`);
 		}
 	}
-	const canvas = new Uint8Array(width * height * 4);
+	const stride = width * 4;
+	const canvas = new Uint8Array(stride * height);
+	const pixels = new DataView(canvas.buffer);
 	const frames: Sprite[] = [];
 	const delays: number[] = [];
 	for (let i = 0; i < image.frames.length; i++) {
 		const f = image.frames[i]!;
-		const left = f.x * 2;
-		const top = f.y * 2;
+		const start = f.y * 2 * stride + f.x * 8;
+		const rowBytes = f.width * 4;
 		await yieldToEventLoop();
 		signal?.throwIfAborted();
 		const data = await image.getFrameData(i);
 		signal?.throwIfAborted();
 		delays.push(normalizeDelay(f.delay));
-		for (let y = 0; y < f.height; y++) {
-			for (let x = 0; x < f.width; x++) {
-				const s = (y * f.width + x) * 4;
-				const p = ((top + y) * width + left + x) * 4;
-				const alpha = data[s + 3]!;
-				if (f.blend === false || alpha === 255) {
-					canvas[p] = data[s]!;
-					canvas[p + 1] = data[s + 1]!;
-					canvas[p + 2] = data[s + 2]!;
-					canvas[p + 3] = alpha;
-				} else if (alpha > 0) {
-					// Alpha blending over what the canvas already holds.
-					const back = canvas[p + 3]! / 255;
-					const front = alpha / 255;
-					const out = front + back * (1 - front);
-					for (let c = 0; c < 3; c++) canvas[p + c] = (data[s + c]! * front + canvas[p + c]! * back * (1 - front)) / out;
-					canvas[p + 3] = out * 255;
+		if (f.blend === false) {
+			replaceRect(canvas, start, stride, data, rowBytes);
+		} else {
+			const patch = new DataView(data.buffer, data.byteOffset, data.byteLength);
+			for (let y = 0, s = 0, dest = start; y < f.height; y++, dest += stride) {
+				for (let p = dest; p < dest + rowBytes; p += 4, s += 4) {
+					const pixel = patch.getUint32(s, true);
+					const alpha = pixel >>> 24;
+					if (alpha === 0) continue;
+					if (alpha === 255 || canvas[p + 3] === 0) {
+						pixels.setUint32(p, pixel, true);
+					} else {
+						const back = canvas[p + 3]!;
+						// Source-over weights in units of 1/255². Round straight RGB and alpha independently.
+						const frontWeight = alpha * 255;
+						const backWeight = back * (255 - alpha);
+						const out = frontWeight + backWeight;
+						for (let c = 0; c < 3; c++) canvas[p + c] = Math.round((data[s + c]! * frontWeight + canvas[p + c]! * backWeight) / out);
+						canvas[p + 3] = Math.round(out / 255);
+					}
 				}
 			}
 		}
 		frames.push(snapshotSprite(canvas, width, height));
-		if (f.dispose) {
-			for (let y = 0; y < f.height; y++) canvas.fill(0, ((top + y) * width + left) * 4, ((top + y) * width + left + f.width) * 4);
-		}
+		if (f.dispose) clearRect(canvas, start, stride, rowBytes, f.height);
 	}
 	return { frames, delays };
 }

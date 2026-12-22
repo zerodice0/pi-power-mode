@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { inflateSync } from "node:zlib";
+import { crc32, inflateSync } from "node:zlib";
 import { test } from "node:test";
 import { builtinCharacter } from "../character.ts";
 import { CharacterController } from "../character-controller.ts";
-import { DOT_SPAWN_LIFT, type DotParticle, drawDotImage } from "../dots.ts";
-import { MAX_PNG_PIXELS, encodePng, encodePngScanlines } from "../kitty.ts";
+import { DOT_SPAWN_LIFT, type DotCursor, type DotParticle, drawDotImage } from "../dots.ts";
+import { MAX_PNG_PIXELS, encodePng } from "../kitty.ts";
 import { MAX_CELL_PX, MIN_CELL_PX, characterLayout, ompDrawingCell, placeSprite, validCellSize } from "../layout.ts";
 
 // ---- terminal-reported cell sizes ----
@@ -41,10 +41,36 @@ test("characterLayout stays small whatever size it is given", () => {
 	}
 });
 
+function inflateScanlines(png: Buffer, width: number, height: number): Buffer {
+	assert.deepEqual([...png.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	assert.equal(png.readUInt32BE(8), 13);
+	assert.equal(png.toString("ascii", 12, 16), "IHDR");
+	assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [width, height]);
+	assert.deepEqual([...png.subarray(24, 29)], [8, 6, 0, 0, 0]);
+	assert.equal(png.readUInt32BE(29), crc32(png.subarray(12, 29)));
+	assert.equal(png.toString("ascii", 37, 41), "IDAT");
+	const end = 41 + png.readUInt32BE(33);
+	assert.equal(png.readUInt32BE(end), crc32(png.subarray(37, end)));
+	assert.deepEqual([...png.subarray(end + 4)], [0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+	const stride = width * 4 + 1;
+	const raw = inflateSync(png.subarray(41, end), { maxOutputLength: height * stride });
+	assert.equal(raw.length, height * stride);
+	return raw;
+}
+
+function assertScanlines(raw: Buffer, rgba: Uint8Array, width: number, height: number, label?: string): void {
+	const stride = width * 4 + 1;
+	const pixels = Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+	for (let y = 0; y < height; y++) {
+		assert.equal(raw[y * stride], 0, `${label ?? "image"} row ${y}: filter byte`);
+		assert.deepEqual(raw.subarray(y * stride + 1, (y + 1) * stride), pixels.subarray(y * (stride - 1), (y + 1) * (stride - 1)), `${label ?? "image"} row ${y}`);
+	}
+}
+
 // ---- dots ----
 
 /** The dot drawing as it was before it moved to dots.ts: straight RGBA, one cell test per pixel. */
-function referenceDots(particles: readonly DotParticle[], cw: number, ch: number, width: number, height: number, cursor: { row: number; col: number; width: number }) {
+function referenceDots(particles: readonly DotParticle[], cw: number, ch: number, width: number, height: number, cursor: DotCursor) {
 	const unit = ch / 18;
 	const margin = 6 * unit;
 	const dots: { cx: number; cy: number; size: number; rgb: [number, number, number]; a: number }[] = [];
@@ -101,43 +127,63 @@ function scatter(count: number, seed: number, cols: number, rows: number): DotPa
 			y: rnd() * (rows + 6) - 3,
 			size: 3 + Math.floor(rnd() * 4),
 			rgb: [Math.floor(rnd() * 256), Math.floor(rnd() * 256), Math.floor(rnd() * 256)] as [number, number, number],
-			life: 1 + rnd() * maxLife,
+			life: 1 + rnd() * (maxLife - 1),
 			maxLife,
 		};
 	});
 }
 
-test("drawDotImage draws the same pixels as the earlier RGBA drawing, in PNG scanline form", () => {
+function assertDotPixels(particles: readonly DotParticle[], cw: number, ch: number, cols: number, rows: number, cursor: DotCursor, label?: string): void {
+	const want = referenceDots(particles, cw, ch, cols, rows, cursor)!;
+	const got = drawDotImage(particles, cw, ch, cols, rows, cursor)!;
+	assert.ok(want && got);
+	assert.deepEqual([got.col, got.cols, got.rows, got.width, got.height], [want.col, want.cols, want.rows, want.w, want.h]);
+	assertScanlines(inflateScanlines(got.png, got.width, got.height), want.rgba, want.w, want.h, label);
+}
+
+test("drawDotImage draws the same pixels as the earlier RGBA drawing", () => {
 	for (const [cw, ch] of [[9, 18], [18, 36], [7, 14], [10, 21]] as const) {
 		for (let seed = 1; seed <= 20; seed++) {
 			const particles = scatter(80, seed, 80, 24);
 			const cursor = { row: 10, col: 30, width: seed % 2 ? 1 : 2 };
-			const want = referenceDots(particles, cw, ch, 80, 24, cursor);
-			const got = drawDotImage(particles, cw, ch, 80, 24, cursor);
-			assert.equal(got === undefined, want === undefined);
-			if (!got || !want) continue;
-			assert.deepEqual([got.col, got.cols, got.rows, got.width, got.height], [want.col, want.cols, want.rows, want.w, want.h]);
-			const stride = got.width * 4 + 1;
-			for (let y = 0; y < got.height; y++) {
-				assert.equal(got.scanlines[y * stride], 0, "filter byte");
-				assert.deepEqual(got.scanlines.subarray(y * stride + 1, (y + 1) * stride), want.rgba.subarray(y * got.width * 4, (y + 1) * got.width * 4), `${cw}x${ch} seed ${seed} row ${y}`);
-			}
-			// The two PNG routes give the same file.
-			assert.deepEqual(encodePngScanlines(got.width, got.height, got.scanlines), encodePng(want.w, want.h, want.rgba));
+			assertDotPixels(particles, cw, ch, 80, 24, cursor, `${cw}x${ch} seed ${seed}`);
 		}
 	}
 });
 
+const particle = (x: number, y: number): DotParticle => ({ x, y, size: 6, rgb: [255, 0, 0], life: 10, maxLife: 10 });
+
+test("drawDotImage keeps the newest color and highest alpha across heavy overlaps", () => {
+	const particles = scatter(80, 27, 1, 1).map((p) => ({ ...p, x: 33.5 + p.x / 100, y: 3.1 + p.y / 100 }));
+	assertDotPixels(particles, 9, 18, 80, 24, { row: 3, col: 34, width: 1 });
+});
+
 test("drawDotImage never paints the cursor cell and skips particles at impossible positions", () => {
-	const p = (x: number, y: number): DotParticle => ({ x, y, size: 6, rgb: [255, 0, 0], life: 10, maxLife: 10 });
 	const cursor = { row: 5, col: 20, width: 1 };
-	const img = drawDotImage([p(20, 5), p(Number.NaN, 3), p(Number.POSITIVE_INFINITY, 3), p(1e300, 3), p(-1e300, 3)], 9, 18, 80, 24, cursor)!;
+	const img = drawDotImage([particle(20, 5), ...[Number.NaN, Number.POSITIVE_INFINITY, 1e300, -1e300].map((x) => particle(x, 3))], 9, 18, 80, 24, cursor)!;
 	assert.ok(img);
-	const stride = img.width * 4 + 1;
-	for (let y = 5 * 18; y < 6 * 18; y++) {
-		for (let x = 20 * 9 - img.col * 9; x < 21 * 9 - img.col * 9; x++) assert.equal(img.scanlines[y * stride + 1 + x * 4 + 3], 0);
-	}
-	assert.equal(drawDotImage([p(Number.NaN, 3)], 9, 18, 80, 24, cursor), undefined);
+	const want = referenceDots([particle(20, 5)], 9, 18, 80, 24, cursor)!;
+	assertScanlines(inflateScanlines(img.png, img.width, img.height), want.rgba, want.w, want.h);
+	assert.equal(drawDotImage([particle(Number.NaN, 3)], 9, 18, 80, 24, cursor), undefined);
+});
+
+test("drawDotImage preserves a one-pixel gap where the cursor splits dots", () => {
+	const particles: DotParticle[] = [particle(10, 1.1), { ...particle(11, 1.14), rgb: [1, 2, 3], life: 1 }];
+	assertDotPixels(particles, 1, 18, 40, 5, { row: 1, col: 10, width: 1 });
+});
+
+test("drawDotImage handles rows wider than the deflate window and 256px cells", () => {
+	const particles = [particle(0, 0), particle(33, 0)];
+	assertDotPixels(particles, 256, 256, 34, 1, { row: 1, col: 0, width: 1 });
+});
+
+test("drawDotImage encodes a transparent frame when the cursor masks every dot", () => {
+	assertDotPixels([particle(0, 0)], 256, 256, 1, 1, { row: 0, col: 0, width: 1 });
+});
+
+test("drawDotImage preserves pixels and checksums around a near-limit empty region", () => {
+	const particles = [particle(1, 1), particle(99, 101)];
+	assertDotPixels(particles, 20, 20, 100, 103, { row: 0, col: 0, width: 1 });
 });
 
 test("drawDotImage refuses an image over the pixel budget before allocating it", () => {
@@ -155,21 +201,15 @@ test("drawDotImage refuses an image over the pixel budget before allocating it",
 test("encodePng refuses sizes that are not whole, positive and within the pixel budget", () => {
 	for (const [w, h] of [[0, 1], [1, 0], [-1, 1], [1.5, 1], [Number.NaN, 1], [Number.POSITIVE_INFINITY, 1], [1 << 20, 1 << 20], [MAX_PNG_PIXELS + 1, 1]] as const) {
 		assert.throws(() => encodePng(w, h, new Uint8Array(4)), RangeError, `${w}x${h}`);
-		assert.throws(() => encodePngScanlines(w, h, new Uint8Array(5)), RangeError, `${w}x${h}`);
 	}
 	assert.throws(() => encodePng(2, 2, new Uint8Array(4)), RangeError, "data shorter than the size");
-	assert.throws(() => encodePngScanlines(2, 2, new Uint8Array(5)), RangeError);
+	assert.throws(() => encodePng(2, 2, new Uint8Array(20)), RangeError, "data longer than the size");
 });
 
 test("encodePng output inflates to the scanlines of the pixels", () => {
 	const rgba = Uint8Array.from({ length: 3 * 2 * 4 }, (_, i) => i * 7);
 	const png = encodePng(3, 2, rgba);
-	assert.deepEqual([...png.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-	const idat = png.indexOf("IDAT");
-	const length = png.readUInt32BE(idat - 4);
-	const raw = inflateSync(png.subarray(idat + 4, idat + 4 + length));
-	assert.equal(raw.length, 2 * 13);
-	assert.deepEqual([...raw.subarray(1, 13)], [...rgba.subarray(0, 12)]);
+	assertScanlines(inflateScanlines(png, 3, 2), rgba, 3, 2);
 });
 
 // ---- the animation timer ----

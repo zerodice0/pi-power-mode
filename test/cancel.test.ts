@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readBounded, readBoundedFile } from "../bounded-file.ts";
 import { decodeImage, loadImageFile } from "../custom-image.ts";
+import { powerMode } from "../power-mode.ts";
 import { Latest } from "../safe-text.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pm-cancel-"));
@@ -68,6 +69,23 @@ test("an abort during the read of a real file rejects with the abort, never with
 		(buf) => assert.equal(buf.length, 8 * 1024 * 1024),
 		(error) => assert.ok(isAbort(error), String(error)),
 	);
+});
+
+test("a new character choice or shutdown supersedes a pending custom image import", async () => {
+	const notices: string[] = [];
+	const context = { cwd: root, ui: { notify: (message: string) => notices.push(message) } };
+	const mode = powerMode(join(root, "load-config.json"), () => {});
+	const pending = mode.command.handler(`character ${fixture("anim.gif")}`, context);
+	await mode.command.handler("character bun", context);
+	await pending;
+	assert.equal(mode.controller.character?.name, "bun");
+	assert.equal(notices.length, 1);
+
+	const stopping = mode.command.handler(`character ${fixture("anim.gif")}`, context);
+	mode.stop();
+	await stopping;
+	assert.equal(mode.controller.character?.name, "bun");
+	assert.equal(notices.length, 1);
 });
 
 for (const name of ["anim.gif", "anim.apng", "anim.webp"]) {

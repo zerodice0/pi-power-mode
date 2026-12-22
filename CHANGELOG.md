@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- omp: text particles no longer remove the color of the border and text to their right.
+- Custom images: short interlaced GIF frames keep all their rows, APNG frames that restore the previous picture no longer bring back pixels that were already cleared, and blending translucent WebP frames no longer darkens colors slightly.
+- Particles cost less to draw, both as text and as Kitty images. Moving the character along the line no longer encodes its picture again in omp.
+- Power Mode starts faster with a built-in character, because the image decoders load only when a custom image is used. Custom images also decode somewhat faster.
+
 ## [0.3.0] - 2026-12-15
 
 - Added an omp terminal extension in the same package. Use the same `/powermode` commands, characters, custom images and typing effects with separate settings for pi and omp.

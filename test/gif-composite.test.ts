@@ -144,19 +144,19 @@ test("an interlaced GIF sub-frame is put back in row order and stays inside its 
 	}
 });
 
-test("a tiny interlaced GIF sub-frame never writes into other rows of the canvas", async () => {
-	// A two-row frame makes the decoder jump to the second interlace pass, which lies below the frame.
-	for (const [y, h] of [[0, 2], [1, 1], [3, 2], [0, 3]] as const) {
+test("a tiny interlaced GIF sub-frame skips empty passes but still draws every row inside its rectangle", async () => {
+	// The second interlace pass starts at row 4, so it is empty for all these frames.
+	const colors = [RED, GREEN, BLUE];
+	for (const [y, h] of [[0, 2], [1, 1], [3, 2], [0, 3], [5, 4]] as const) {
 		const indices = Array.from({ length: 3 * h }, (_, i) => Math.floor(i / 3) % 3);
 		const image = await decodeImage(buildGif(5, 12, [{ x: 1, y, w: 3, h, indices, interlaced: true }]));
 		const rgba = image.frames[0]!.rgba;
 		for (let py = 0; py < 12; py++) {
 			for (let px = 0; px < 5; px++) {
-				if (px >= 1 && px < 4 && py >= y && py < y + h) continue;
-				assert.deepEqual(pixel(rgba, 5, px, py), CLEAR, `frame y=${y} h=${h} pixel ${px},${py}`);
+				const inside = px >= 1 && px < 4 && py >= y && py < y + h;
+				assert.deepEqual(pixel(rgba, 5, px, py), inside ? colors[(py - y) % 3] : CLEAR, `frame y=${y} h=${h} pixel ${px},${py}`);
 			}
 		}
-		assert.deepEqual(pixel(rgba, 5, 1, y), RED);
 	}
 });
 
