@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.1] - 2026-12-22
 
 - omp: text particles no longer remove the color of the border and text to their right.
 - Custom images: short interlaced GIF frames keep all their rows, APNG frames that restore the previous picture no longer bring back pixels that were already cleared, and blending translucent WebP frames no longer darkens colors slightly.
