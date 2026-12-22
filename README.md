@@ -35,6 +35,15 @@ The terminal painter uses omp's version-specific `term/paint` API; the native Te
 On Herdr desktop the extension uses direct Kitty graphics even when omp's own image detection is off.
 Use `OMP_POWERMODE_RENDER=char` if the terminal doesn't display those images. tmux always uses text.
 
+With kitty graphics, how omp plays the pictures depends on the terminal:
+
+- `animate` (kitty, Ghostty 1.4 or newer): the terminal stores the pictures and plays them itself.
+- `crop` (herdr 0.9.5 or newer): the pictures are stored once, and each particle frame only sends small position updates.
+- `repaint` (every other terminal): omp redraws and sends a new picture for each particle frame. The other two
+  modes also use this briefly after a start, a resize or a full-screen picker.
+
+Set `OMP_POWERMODE_PLAYBACK=animate|crop|repaint` to override the choice.
+
 ## Commands
 
 | Command | Action |
@@ -122,6 +131,7 @@ blank row above the editor and the shake margin.
 | --- | --- |
 | `PI_POWERMODE_RENDER=char\|kitty` | Force the character path or the kitty path. Without it, kitty is used when pi reports kitty image support and pi is not inside tmux. |
 | `PI_POWERMODE_CONFIG` | Path of the config file instead of `power-mode.json` in pi's agent directory. |
+| `OMP_POWERMODE_PLAYBACK=animate\|crop\|repaint` | omp only: override the playback mode chosen for the terminal (see [omp](#omp-terminal-ui-1961)). No effect on text particles. |
 
 ## Development
 

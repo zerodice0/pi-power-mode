@@ -33,7 +33,7 @@ declare module "@oh-my-pi/pi-tui" {
 }
 
 declare module "@oh-my-pi/pi-tui/term/paint" {
-	type Node = {
+	export type Node = {
 		kind: string; key(): string | undefined; children(): readonly Node[];
 		props(): { role?: string; term?: { shape?: string }; text?: string };
 	};
@@ -52,6 +52,22 @@ declare module "@oh-my-pi/pi-tui/term/paint" {
 declare module "@oh-my-pi/pi-tui/text/width" {
 	export function pieces(text: string): { text: string; width: number; escape: boolean }[];
 	export function sliceCells(text: string, start: number, length: number): { width: number; text: string };
+}
+
+declare module "@oh-my-pi/pi-tui/driver/session" {
+	export interface TerminalDriver {
+		readonly columns: number;
+		readonly rows: number;
+		readonly images?: {
+			takeSequences(screen: "main" | "alternate", rows: readonly string[]): { uploads: string; commands: string };
+		};
+		writeRaw(text: string): void;
+		deferOutput(callback: () => void): boolean;
+		onReplay(callback: () => void): () => void;
+		onResize(callback: (cols: number, rows: number) => void): () => void;
+		onCapabilities(callback: () => void): () => void;
+	}
+	export function activeTerminalDriver(): TerminalDriver | undefined;
 }
 
 declare module "@oh-my-pi/pi-tui/driver/caps/detect" {

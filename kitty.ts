@@ -39,15 +39,20 @@ export function encodePng(width: number, height: number, rgba: Uint8Array): Buff
 
 /** Kitty "transmit and display" command: no cursor move, fixed cell box, stable image id, z-index. */
 export function kittyImageSequence(png: Buffer, imageId: number, columns: number, rows: number): string {
+	return kittyPngSequence(png, "T", `C=1,c=${columns},r=${rows},i=${imageId},z=${KITTY_Z}`);
+}
+
+export function kittyPngSequence(png: Buffer, action: "T" | "t" | "f", params: string): string {
 	const b64 = png.toString("base64");
-	const params = `a=T,f=100,q=2,C=1,c=${columns},r=${rows},i=${imageId},z=${KITTY_Z}`;
+	const first = `\x1b_Ga=${action},f=100,q=2,${params}`;
 	const CHUNK = 4096;
-	if (b64.length <= CHUNK) return `\x1b_G${params};${b64}\x1b\\`;
-	let out = "";
-	for (let off = 0; off < b64.length; off += CHUNK) {
-		const chunk = b64.slice(off, off + CHUNK);
-		const more = off + CHUNK < b64.length ? 1 : 0;
-		out += off === 0 ? `\x1b_G${params},m=${more};${chunk}\x1b\\` : `\x1b_Gm=${more};${chunk}\x1b\\`;
+	// Keep the legacy transmit-and-display sequence unchanged.
+	if (b64.length <= CHUNK) return `${first}${action === "T" ? "" : ",m=0"};${b64}\x1b\\`;
+	const next = action === "f" ? "\x1b_Gq=2,a=f" : action === "t" ? "\x1b_Gq=2" : "\x1b_G";
+	let out = `${first},m=1;${b64.slice(0, CHUNK)}\x1b\\`;
+	for (let off = CHUNK; off < b64.length; off += CHUNK) {
+		const end = off + CHUNK;
+		out += `${next}${action === "T" ? "" : ","}m=${end < b64.length ? 1 : 0};${b64.slice(off, end)}\x1b\\`;
 	}
 	return out;
 }

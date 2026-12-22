@@ -1,5 +1,5 @@
 import type { Character } from "./character.ts";
-import { CharacterMachine, type Pose, stillIdlePose } from "./motion.ts";
+import { CharacterMachine, type Pose, type StateSpan, stillIdlePose } from "./motion.ts";
 
 /**
  * Shared between the extension's event handlers and the editor. It owns the animation state and one timer that
@@ -37,6 +37,11 @@ export class CharacterController {
 		this.wake();
 	}
 
+	/** The paint already in progress will present the changed state. */
+	typedInPaint(now: number): void {
+		this.machine.typed(now);
+	}
+
 	setWorking(on: boolean): void {
 		this.machine.setWorking(on, this.now());
 		this.wake();
@@ -59,6 +64,11 @@ export class CharacterController {
 	peek(stillIdle = false): Pose {
 		const pose = this.machine.at(this.now());
 		return stillIdle ? stillIdlePose(pose) : pose;
+	}
+
+	/** The current state and when it ends, for playback that does not repaint individual frames. */
+	peekState(span?: StateSpan, now = this.now()): StateSpan {
+		return this.machine.stateAt(now, span);
 	}
 
 	/** The editor drew `pose`: remember it is on screen and schedule the render for the next change. */

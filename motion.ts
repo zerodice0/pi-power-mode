@@ -25,6 +25,12 @@ export type Pose = {
 	nextChangeAt: number | undefined;
 };
 
+export type StateSpan = {
+	state: StateName;
+	/** Absolute time at which the state ends without another event, independent of frame changes. */
+	endsAt: number | undefined;
+};
+
 /** The idle pose as one fixed frame; other poses are unchanged. */
 export function stillIdlePose(pose: Pose): Pose {
 	return pose.state === "idle" ? { state: "idle", frame: 0, nextChangeAt: undefined } : pose;
@@ -106,38 +112,44 @@ export class CharacterMachine {
 		this.jumpStart = Number.NEGATIVE_INFINITY;
 	}
 
-	at(now: number): Pose {
-		const earliest = (...times: (number | undefined)[]): number | undefined => {
-			const finite = times.filter((t): t is number => t !== undefined && Number.isFinite(t));
-			return finite.length > 0 ? Math.min(...finite) : undefined;
-		};
+	stateAt(now: number, span: StateSpan = { state: "idle", endsAt: undefined }): StateSpan {
 		const collapseElapsed = now - this.collapseStart;
 		if (collapseElapsed >= 0 && collapseElapsed < COLLAPSE_HOLD_MS) {
-			const { frame, remaining } = frameAt(this.timings.collapse, collapseElapsed);
-			return {
-				state: "collapse",
-				frame,
-				nextChangeAt: earliest(remaining === undefined ? undefined : now + remaining, this.collapseStart + COLLAPSE_HOLD_MS),
-			};
+			span.state = "collapse";
+			span.endsAt = this.collapseStart + COLLAPSE_HOLD_MS;
+			return span;
 		}
-		const jumpElapsed = now - this.jumpStart;
-		if (jumpElapsed >= 0 && jumpElapsed < total(this.timings.jump)) {
-			const { frame, remaining } = frameAt(this.timings.jump, jumpElapsed);
-			return {
-				state: "jump",
-				frame,
-				nextChangeAt: earliest(remaining === undefined ? undefined : now + remaining, this.jumpStart + total(this.timings.jump)),
-			};
+		if (this.jumpStart !== Number.NEGATIVE_INFINITY) {
+			const elapsed = now - this.jumpStart;
+			const length = total(this.timings.jump);
+			if (elapsed >= 0 && elapsed < length) {
+				span.state = "jump";
+				span.endsAt = Number.isFinite(length) ? this.jumpStart + length : undefined;
+				return span;
+			}
 		}
 		if (this.danceActive(now)) {
-			const { frame, remaining } = frameAt(this.timings.dance, now - this.danceStart);
-			return {
-				state: "dance",
-				frame,
-				nextChangeAt: earliest(remaining === undefined ? undefined : now + remaining, this.working ? undefined : this.typingUntil),
-			};
+			span.state = "dance";
+			span.endsAt = this.working ? undefined : this.typingUntil;
+		} else {
+			span.state = "idle";
+			span.endsAt = undefined;
 		}
-		const { frame, remaining } = frameAt(this.timings.idle, now - this.epoch);
-		return { state: "idle", frame, nextChangeAt: remaining === undefined ? undefined : now + remaining };
+		return span;
+	}
+
+	at(now: number): Pose {
+		const { state, endsAt } = this.stateAt(now);
+		const start = state === "collapse" ? this.collapseStart
+			: state === "jump" ? this.jumpStart
+			: state === "dance" ? this.danceStart : this.epoch;
+		const { frame, remaining } = frameAt(this.timings[state], now - start);
+		const nextFrameAt = remaining === undefined ? undefined : now + remaining;
+		return {
+			state, frame,
+			nextChangeAt: nextFrameAt === undefined ? endsAt
+				: endsAt === undefined ? nextFrameAt
+				: Math.min(nextFrameAt, endsAt),
+		};
 	}
 }

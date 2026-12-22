@@ -37,6 +37,7 @@ let runStart = new Int32Array(1024);
 let runEnd = new Int32Array(1024);
 let runDot = new Int32Array(1024);
 let runs = 0;
+const image = { col: 0, cols: 0, rows: 0, firstY: 0, lastY: 0 };
 // Newest dot and highest alpha packed per pixel, allocated only for overlapping runs.
 let overlap = new Uint32Array(128);
 
@@ -118,21 +119,19 @@ function paintOverlap(first: number, stop: number, start: number, end: number): 
 	}
 }
 
-/**
- * Draws the particles as dots into one transparent image that hangs from the first sky row and covers only the
- * bounding box of the dots. The cursor cell is never painted. `cellW` and `cellH` must be sane pixel sizes
- * (see `validCellSize`); returns undefined when nothing is visible or the image would exceed `MAX_PNG_PIXELS`.
- */
-export function drawDotImage(
+function prepareDotRows(
 	particles: readonly DotParticle[],
-	cellW: number,
-	cellH: number,
+	cw: number,
+	ch: number,
 	screenCols: number,
 	screenRows: number,
 	cursor: DotCursor,
-): DotImage | undefined {
-	const cw = Math.max(1, Math.round(cellW));
-	const ch = Math.max(1, Math.round(cellH));
+	crop = false,
+): boolean {
+	// A sheet crops the painted pixels; unlike a viewport, it doesn't cull dots by their centers.
+	const firstCol = crop ? -Infinity : 0;
+	const firstRow = crop ? -Infinity : 0;
+	const endRow = crop ? Infinity : screenRows;
 	// Dot sizes are written for an 18 px tall cell; scale them for HiDPI cells.
 	const unit = ch / 18;
 	const margin = DOT_MAX_PX * unit;
@@ -148,7 +147,7 @@ export function drawDotImage(
 		if (!Number.isFinite(cx) || !Number.isFinite(cy)) continue;
 		const col = Math.floor(cx / cw);
 		const row = Math.floor(cy / ch);
-		if (row < 0 || row >= screenRows || col < 0 || col >= screenCols) continue;
+		if (row < firstRow || row >= endRow || col < firstCol || col >= screenCols) continue;
 		const dot = (dots[count++] ??= { cx: 0, y: 0, size: 0, r: 0, g: 0, b: 0, a: 0 });
 		dot.cx = cx;
 		dot.size = Math.max(2, Math.round(p.size * unit));
@@ -163,17 +162,18 @@ export function drawDotImage(
 		maxCol = Math.max(maxCol, Math.floor((cx + margin) / cw));
 		maxRow = Math.max(maxRow, Math.floor((cy + margin) / ch));
 	}
-	if (count === 0) return undefined;
-	const col0 = Math.max(0, minCol);
+	if (count === 0) return false;
+	const col0 = Math.max(firstCol, minCol);
 	const cols = Math.min(screenCols - 1, maxCol) - col0 + 1;
 	const rows = Math.min(screenRows - 1, maxRow) + 1;
-	if (cols < 1 || rows < 1) return undefined;
+	const low = crop ? firstY : 0;
 	const w = cols * cw;
 	const h = rows * ch;
 	// Checked before anything is sized from it: the cell size and the terminal size both come from the terminal.
-	if (!(w * h <= MAX_PNG_PIXELS)) return undefined;
-	firstY = Math.max(0, firstY);
+	if (cols < 1 || h <= low || !(w * (h - low) <= MAX_PNG_PIXELS)) return false;
+	firstY = Math.max(low, firstY);
 	lastY = Math.min(h, lastY);
+	if (crop && lastY <= firstY) return false;
 	const pixelRows = lastY - firstY;
 	if (heads.length < pixelRows) {
 		heads = new Int32Array(pixelRows);
@@ -188,7 +188,7 @@ export function drawDotImage(
 	for (let i = 0; i < count; i++) {
 		const { cx, y: y0, size } = dots[i]!;
 		const x0 = Math.round(cx - size / 2) - left;
-		const top = Math.max(y0, 0);
+		const top = Math.max(y0, low);
 		const bottom = Math.min(y0 + size, h);
 		for (let y = top; y < bottom; y++) {
 			// Round the corners of the larger dots.
@@ -204,12 +204,21 @@ export function drawDotImage(
 		}
 	}
 
-	startPng(w, h, runs);
+	image.col = col0;
+	image.cols = cols;
+	image.rows = rows;
+	image.firstY = firstY;
+	image.lastY = lastY;
+	return true;
+}
+
+function writeRows(w: number, from: number, to: number, top: number, bottom: number, offsetX: number): void {
 	const stride = w * 4 + 1;
-	skip(firstY * stride);
-	for (let y = 0; y < pixelRows; y++) {
+	const right = w - offsetX;
+	skip(top * stride);
+	for (let y = from; y < to; y++) {
 		skip(1); // no scanline filter
-		let x = 0;
+		let x = -offsetX;
 		for (let run = heads[y]!; run >= 0; ) {
 			const start = runStart[run]!;
 			let end = runEnd[run]!;
@@ -236,8 +245,66 @@ export function drawDotImage(
 			x = end;
 			run = next;
 		}
-		skip((w - x) * 4);
+		skip((right - x) * 4);
 	}
-	skip((h - lastY) * stride);
-	return { col: col0, cols, rows, width: w, height: h, png: finishPng() };
+	skip(bottom * stride);
+}
+
+/**
+ * Draws the particles as dots into one transparent image that hangs from the first sky row and covers only the
+ * bounding box of the dots. The cursor cell is never painted. `cellW` and `cellH` must be sane pixel sizes
+ * (see `validCellSize`); returns undefined when nothing is visible or the image would exceed `MAX_PNG_PIXELS`.
+ */
+export function drawDotImage(
+	particles: readonly DotParticle[],
+	cellW: number,
+	cellH: number,
+	screenCols: number,
+	screenRows: number,
+	cursor: DotCursor,
+): DotImage | undefined {
+	const cw = Math.max(1, Math.round(cellW));
+	const ch = Math.max(1, Math.round(cellH));
+	if (!prepareDotRows(particles, cw, ch, screenCols, screenRows, cursor)) return undefined;
+	const { col, cols, rows, firstY, lastY } = image;
+	const width = cols * cw, height = rows * ch;
+	startPng(width, height, runs);
+	writeRows(width, 0, lastY - firstY, firstY, height - lastY, 0);
+	return { col, cols, rows, width, height, png: finishPng() };
+}
+
+/** Bounds in cells (right and bottom exclusive) and the span budget for encoding this picture. */
+export function dotFrameBounds(
+	particles: readonly DotParticle[], cw: number, ch: number, cursor: DotCursor,
+): { left: number; right: number; top: number; bottom: number; spans: number } | undefined {
+	if (!prepareDotRows(particles, cw, ch, Infinity, Infinity, cursor, true) || !runs) return undefined;
+	let minX = Infinity, maxX = 0, minY = Infinity, maxY = 0;
+	for (let y = 0; y < image.lastY - image.firstY; y++) {
+		const first = heads[y]!;
+		if (first < 0) continue;
+		minY = Math.min(minY, y);
+		maxY = y + 1;
+		minX = Math.min(minX, runStart[first]!);
+		for (let run = first; run >= 0; run = runNext[run]!) maxX = Math.max(maxX, runEnd[run]!);
+	}
+	return {
+		left: image.col + Math.floor(minX / cw), right: image.col + Math.ceil(maxX / cw),
+		top: Math.floor((image.firstY + minY) / ch), bottom: Math.ceil((image.firstY + maxY) / ch), spans: runs,
+	};
+}
+
+/** Appends one picture to an open PNG. The canvas must contain all runs found by `dotFrameBounds`. */
+export function writeDotFrame(
+	particles: readonly DotParticle[], cw: number, ch: number, cursor: DotCursor,
+	{ col, row, width, height }: { col: number; row: number; width: number; height: number },
+): void {
+	if (!prepareDotRows(particles, cw, ch, Infinity, Infinity, cursor, true) || !runs) {
+		skip(height * (width * 4 + 1));
+		return;
+	}
+	const canvasY = row * ch;
+	const firstY = Math.max(image.firstY, canvasY);
+	const lastY = Math.min(image.lastY, canvasY + height);
+	writeRows(width, firstY - image.firstY, lastY - image.firstY, firstY - canvasY,
+		canvasY + height - lastY, (image.col - col) * cw);
 }
