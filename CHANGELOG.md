@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- omp: typing no longer stops omp 19.7.0 with an error when kitty graphics are in use. omp versions without the needed terminal driver call now redraw the particles for each frame, as in 0.3.1.
+
 ## [0.4.1] - 2026-12-23
 
 - omp in herdr: typed characters are held up less by particle pictures after a start, a workspace switch or a resize. omp now sends about 14 KB of pixels with the first key instead of about 3 MB, and the rest follows between keys in smaller pages. Particles, their paths and their timing are unchanged.

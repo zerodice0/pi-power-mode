@@ -125,7 +125,8 @@ export function attachEffects(
 		if (!driver) return;
 		const images = driver.images;
 		const original = images?.takeSequences;
-		if (!images || typeof original !== "function") return;
+		// Without these hooks (omp 19.7.0 has no deferOutput) the mode stays repaint.
+		if (!images || typeof original !== "function" || typeof driver.deferOutput !== "function") return;
 		const take: typeof original = (screen, rows) => {
 			const sequences = original.call(images, screen, rows);
 			const commands = stored.takeFrame(screen, rows);
