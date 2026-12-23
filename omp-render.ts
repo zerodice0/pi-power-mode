@@ -18,6 +18,9 @@ import { advance, burst, frameMs, type Particle } from "./particles.ts";
 import { SHAKE_MARGIN, shakeInnerWidth, shakeSequence } from "./shake.ts";
 import { StoredEffects } from "./stored-effects.ts";
 
+// Pictures are drawn ahead in slices this long, with pauses between them for input and output.
+const PREPARE_SLICE = 1;
+const PREPARE_PAUSE = 8;
 const NON_ASCII = /[^\x1b\x20-\x7e]/;
 const STYLE = /\x1b\[[\d;:]*m/y;
 const STYLED_INDENT = /^(?: *\x1b\[[\d;:]*m)+/;
@@ -103,7 +106,10 @@ export function attachEffects(
 	let timer: NodeJS.Timeout | undefined;
 	let usingStored = false;
 	let clips: CharacterClips | undefined;
+	let clipsGeneration = -1;
 	let generation = -1;
+	let preparing: NodeJS.Timeout | undefined;
+	let preparedGeneration = -1;
 	let cellW: number | undefined, cellH: number | undefined;
 	let metrics = ompDrawingCell(undefined), drawing = characterLayout(metrics);
 	let blankSky = [""];
@@ -117,6 +123,36 @@ export function attachEffects(
 		timer = undefined;
 		particles.length = offsets.length = 0;
 		controller.hidden();
+	}
+
+	function characterClips(): CharacterClips | undefined {
+		if (!controller.character) return undefined;
+		if (!clips || clipsGeneration !== controller.generation) {
+			clips = new CharacterClips(controller.character, drawing);
+			clipsGeneration = controller.generation;
+		}
+		return clips;
+	}
+
+	/** Draws the pictures the next keys will need, so that no key or tick has to wait for them. */
+	function prepare(cursor: DotCursor, width: number) {
+		clearTimeout(preparing);
+		preparedGeneration = controller.generation;
+		const step = () => {
+			const ready = characterClips();
+			const fit = ready?.fit(cursor.col, cursor.width, width);
+			return (fit && ready!.prepare(fit, mode === "animate")) || stored!.prepare(metrics.widthPx, metrics.heightPx);
+		};
+		const slice = () => {
+			const end = performance.now() + PREPARE_SLICE;
+			do if (!step()) return; while (performance.now() < end);
+			schedule();
+		};
+		const schedule = () => {
+			preparing = setTimeout(slice, PREPARE_PAUSE);
+			preparing.unref();
+		};
+		schedule();
 	}
 
 	function bindDriver() {
@@ -198,6 +234,7 @@ export function attachEffects(
 				metrics = next;
 				drawing = characterLayout(next);
 				clips = undefined;
+				preparedGeneration = -1;
 			}
 		}
 		const size = pixels ? metrics : undefined;
@@ -222,6 +259,7 @@ export function attachEffects(
 		const caretText = block.rows[caret.row]!;
 		const caretWidth = playing ? widths.at(caretText, caret.col) : sliceCells(caretText, caret.col, 1).width || 2;
 		const cursor = { row: caret.row + sky, col: caret.col, width: caretWidth };
+		if (now !== 0 && preparedGeneration !== controller.generation) prepare(cursor, width);
 		if (usingStored !== !!playing) {
 			controller.hidden();
 			if (playing) playing.deleteInFrame(character.clear());
@@ -241,13 +279,10 @@ export function attachEffects(
 		if (playing) {
 			rows[0] = dotRow(size, width, bottom, cursor);
 			const discard = generation !== controller.generation;
-			if (discard) {
-				generation = controller.generation;
-				clips = undefined;
-			}
-			if (layout && controller.character) clips ??= new CharacterClips(controller.character, layout);
-			const fit = clips?.fit(cursor.col, cursor.width, width);
-			if (fit) playing.characterRow(clips!, fit, cursor.col + fit.dx, now);
+			if (discard) generation = controller.generation;
+			const current = characterClips();
+			const fit = current?.fit(cursor.col, cursor.width, width);
+			if (fit) playing.characterRow(current!, fit, cursor.col + fit.dx, now);
 			else playing.hideCharacter(discard);
 			playing.drawBurst(rows, cursor, width, bottom, metrics.widthPx, metrics.heightPx, now, edited, root);
 			return { rows, covering: block.covering, cursor };
@@ -305,6 +340,7 @@ export function attachEffects(
 	const removeDecorator = composer.addDecorator(() => []);
 	function detach() {
 		active = false;
+		clearTimeout(preparing);
 		removeDecorator();
 		pause();
 		for (const hook of hooks) {

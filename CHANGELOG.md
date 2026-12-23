@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- omp in kitty, Ghostty and herdr: Power Mode draws its pictures in short idle slices after a start instead of during your first keys, and keeps them when the terminal is resized or redrawn. The first keystroke and the particle updates after it now need less work from Power Mode.
+
 ## [0.4.2] - 2026-12-23
 
 - omp: typing no longer stops omp 19.7.0 with an error when kitty graphics are in use. omp versions without the needed terminal driver call now redraw the particles for each frame, as in 0.3.1.

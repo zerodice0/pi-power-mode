@@ -102,6 +102,19 @@ export class CharacterClips {
 		return encodePng(fit.width, fit.height, paste(fit.width, fit.height, sprite, x, y));
 	}
 
+	/** Encodes one missing state. False when nothing was missing. */
+	prepare(fit: CharacterFit, animate: boolean): boolean {
+		const data = this.data.get(fit)!;
+		const known = animate ? data.pngs : data.atlases;
+		for (const state of STATE_NAMES) {
+			if (known[state]) continue;
+			if (animate) this.pngs(fit, state);
+			else this.atlas(fit, state);
+			return true;
+		}
+		return false;
+	}
+
 	/** One full-canvas PNG per frame (idle: only the still frame 0). */
 	pngs(fit: CharacterFit, state: StateName): Buffer[] {
 		const data = this.data.get(fit)!;

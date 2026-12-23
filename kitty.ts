@@ -42,8 +42,9 @@ export function kittyImageSequence(png: Buffer, imageId: number, columns: number
 	return kittyPngSequence(png, "T", `C=1,c=${columns},r=${rows},i=${imageId},z=${KITTY_Z}`);
 }
 
-export function kittyPngSequence(png: Buffer, action: "T" | "t" | "f", params: string): string {
-	const b64 = png.toString("base64");
+/** `png` is the file, or its base64 text when it is sent more than once. */
+export function kittyPngSequence(png: Buffer | string, action: "T" | "t" | "f", params: string): string {
+	const b64 = typeof png === "string" ? png : png.toString("base64");
 	const first = `\x1b_Ga=${action},f=100,q=2,${params}`;
 	const CHUNK = 4096;
 	// Keep the legacy transmit-and-display sequence unchanged.

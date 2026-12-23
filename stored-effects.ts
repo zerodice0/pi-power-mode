@@ -1,18 +1,16 @@
 import { randomInt } from "node:crypto";
-import { burstAtlas, burstSheet, type BurstPart, type BurstSheet } from "./burst-sheet.ts";
+import type { BurstPart, BurstSheet } from "./burst-sheet.ts";
 import type { CharacterClips, CharacterFit } from "./character-clip.ts";
 import type { CharacterController } from "./character-controller.ts";
 import type { DotCursor } from "./dots.ts";
 import { encodePng, KITTY_Z } from "./kitty.ts";
 import { type Playback, place, placeAt, play, removeImage, removePlacement, storeAnimation, storeImage } from "./kitty-play.ts";
 import type { Pose, StateName, StateSpan } from "./motion.ts";
-import { advance, burst, type Particle } from "./particles.ts";
+import { advance, type Particle } from "./particles.ts";
+import { ANIMATED_PATTERNS, BODY_PATTERNS, CROP_PATTERNS, PictureStock } from "./picture-stock.ts";
 
 const TRUST_DELAY = 300;
 const BURST_LIMIT = 24;
-const ANIMATED_PATTERNS = 48;
-const BODY_PATTERNS = 2;
-const CROP_PATTERNS = 24;
 const ROOT_SLOT = 1;
 const NO_TIMER = Number.POSITIVE_INFINITY;
 const NO_POSE: Pose = { state: "idle", frame: 0, nextChangeAt: undefined };
@@ -33,7 +31,7 @@ type Options = {
 type BurstPosition = { placement: number; col: number; row: number; start: number | undefined; removal: string };
 type AnimatedBurst = BurstPosition & Omit<BurstSheet, "pngs"> & { id: number; play: string; prefix: string; expires: number };
 type CropPool = {
-	startId: number; starts: (BurstPart | undefined)[]; seeds: Particle[][];
+	stock: PictureStock; startId: number; starts: (BurstPart | undefined)[];
 	bodies: (BodyPage | undefined)[]; pending: number; last: number;
 };
 type BodyPage = { id: number; frames: (BurstPart | undefined)[][] };
@@ -90,6 +88,7 @@ export class StoredEffects {
 	private paintedWidth = 0;
 	private paintedBottom = 0;
 
+	private stock: PictureStock | undefined;
 	private readonly animatedPools = new Map<number, (AnimatedBurst | undefined)[]>();
 	private poolWidth = 0;
 	private animatedPool: (AnimatedBurst | undefined)[] | undefined;
@@ -124,6 +123,17 @@ export class StoredEffects {
 		this.options = options;
 		this.animate = options.mode === "animate";
 		this.trustedAt = options.now() + TRUST_DELAY;
+	}
+
+	/** Draws one burst picture ahead of its first use. False when all of them are ready. */
+	prepare(cellW: number, cellH: number): boolean {
+		return this.stockFor(cellW, cellH).prepare(this.animate);
+	}
+
+	private stockFor(cellW: number, cellH: number): PictureStock {
+		const stock = this.stock;
+		if (stock && stock.cellW === cellW && stock.cellH === cellH) return stock;
+		return this.stock = new PictureStock(cellW, cellH, this.options.interval);
 	}
 
 	trusted(now: number): boolean {
@@ -222,7 +232,7 @@ export class StoredEffects {
 		const interval = this.options.interval;
 		for (const burst of this.bursts) {
 			clip.length = 0;
-			for (const p of ("pool" in burst ? burst.pool.seeds[burst.pattern]! : burst.particles)) {
+			for (const p of ("pool" in burst ? burst.pool.stock.seeds[burst.pattern]! : burst.particles)) {
 				clip.push({ ...p, x: p.x + burst.col, y: p.y + burst.row });
 			}
 			const timed = burst.start === undefined ? 0 : Math.floor((now - burst.start) / interval);
@@ -390,7 +400,7 @@ export class StoredEffects {
 		}
 		if (!asset) {
 			const id = this.nextId++, placement = this.nextPlacement++;
-			const { pngs, ...sheet } = burstSheet(this.cellW, this.cellH, this.options.interval, caretWidth);
+			const { pngs, ...sheet } = this.stockFor(this.cellW, this.cellH).sheet(caretWidth, index);
 			this.uploads += storeAnimation(pngs, Array<number>(sheet.frames).fill(this.options.interval), id);
 			asset = pool[index] = { ...sheet, id, placement, removal: removePlacement(id, placement), play: play(id, false),
 				prefix: relativePrefix(this.anchor, id, placement, sheet.cols, sheet.rows), expires: 0, col: 0, row: 0, start: undefined };
@@ -404,16 +414,11 @@ export class StoredEffects {
 		let pool = this.cropPool;
 		let pattern = (Math.random() * (CROP_PATTERNS - (pool && pool.last >= 0 ? 1 : 0))) | 0;
 		if (!pool) {
-			const seeds = Array.from({ length: CROP_PATTERNS }, () => {
-				const particles: Particle[] = [];
-				burst(particles, 0, 0);
-				return particles;
-			});
-			// Rasterize the common one-cell mask; wider carets clip whole source cells at placement.
-			const { png, variants } = burstAtlas(this.cellW, this.cellH, this.options.interval, 1, seeds, 0, 1);
+			const stock = this.stockFor(this.cellW, this.cellH);
+			const { png, variants } = stock.start();
 			const startId = png ? this.nextId++ : 0;
 			if (png) this.uploads += storeImage(png, startId);
-			pool = { startId, starts: variants.map(frames => frames[0]), seeds,
+			pool = { stock, startId, starts: variants.map(frames => frames[0]),
 				bodies: Array(CROP_PATTERNS / BODY_PATTERNS), pending: -1, last: -1 };
 			this.cropPool = pool;
 		}
@@ -610,9 +615,7 @@ export class StoredEffects {
 					const page = Math.floor(pattern / BODY_PATTERNS);
 					let body = pool.bodies[page];
 					if (!body) {
-						const first = page * BODY_PATTERNS;
-						const { png, variants } = burstAtlas(this.cellW, this.cellH, interval, 1,
-							pool.seeds.slice(first, first + BODY_PATTERNS), 1);
+						const { png, variants } = pool.stock.body(page);
 						const id = png ? this.nextId++ : 0;
 						if (png) {
 							commands += storeImage(png, id);

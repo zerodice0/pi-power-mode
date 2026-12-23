@@ -23,7 +23,7 @@ export function playbackFor(env: NodeJS.ProcessEnv): Playback {
 }
 
 /** Transmit without placing the image. */
-export function storeImage(png: Buffer, id: number): string {
+export function storeImage(png: Buffer | string, id: number): string {
 	return kittyPngSequence(png, "t", `i=${id}`);
 }
 
@@ -33,7 +33,7 @@ function frameGap(ms: number): number {
 }
 
 /** Store same-size PNG frames, leaving frame 1 selected and playback stopped. */
-export function storeAnimation(pngs: readonly Buffer[], gaps: readonly number[], id: number): string {
+export function storeAnimation(pngs: readonly (Buffer | string)[], gaps: readonly number[], id: number): string {
 	if (!pngs.length || gaps.length !== pngs.length) throw new RangeError("An animation needs one gap per picture");
 	let out = storeImage(pngs[0]!, id);
 	for (let i = 1; i < pngs.length; i++) {

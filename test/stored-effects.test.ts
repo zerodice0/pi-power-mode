@@ -269,6 +269,30 @@ for (const mode of ["animate", "crop"] as const) {
 	});
 }
 
+for (const mode of ["animate", "crop"] as const) {
+	test(`${mode} uploads prepared pictures again after a rebuild without drawing new ones`, t => {
+		seedParticles(t);
+		const h = rig(mode);
+		let steps = 0;
+		while (h.effects.prepare(CELL.widthPx, CELL.heightPx)) assert(++steps < 100, "preparing must end");
+		const seen = () => {
+			for (let i = 0; i < 600; i++) {
+				h.paint({ edited: true, showCharacter: false });
+				h.advance(80);
+			}
+			return new Map([...h.terminal.pictures].filter(([, p]) => p.width > 1).map(([id, p]) => [id, p.payload]));
+		};
+		h.advance(300);
+		const before = seen();
+		h.effects.invalidate();
+		h.advance(300);
+		const after = seen();
+		assert.equal(before.size, steps, "every picture was used");
+		for (const id of after.keys()) assert(!before.has(id), "a rebuilt terminal needs new image ids");
+		assert.deepEqual(new Set(after.values()), new Set(before.values()));
+	});
+}
+
 test("crop starts the tick grid at paint rather than a delayed frame write", t => {
 	seedParticles(t);
 	const h = rig("crop");
