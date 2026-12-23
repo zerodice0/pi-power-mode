@@ -46,7 +46,7 @@ function scanlines(png: Buffer, width: number, height: number): Buffer {
 
 function checkBurst(cw: number, ch: number, ms: number, caretWidth: number, makeRandom: () => () => number) {
 	const { pngs, ...layout } = withRandom(makeRandom, () => burstSheet(cw, ch, ms, caretWidth));
-	const { png, width: atlasW, height: atlasH, variants: [atlasFrames] } = withRandom(makeRandom, () => burstAtlas(cw, ch, ms, caretWidth, 1));
+	const { png, width: atlasW, height: atlasH, variants: [atlasFrames] } = burstAtlas(cw, ch, ms, caretWidth, [layout.particles], 0);
 	const { width, height, cols, rows, frames, left, up } = layout;
 	assert.equal(pngs.length, frames);
 	assert.equal(width, cols * cw);
@@ -54,7 +54,7 @@ function checkBurst(cw: number, ch: number, ms: number, caretWidth: number, make
 	assert.ok(left >= 0 && left < cols);
 	assert.ok(up >= 0 && up < rows);
 	const stride = width * 4 + 1;
-	const atlas = scanlines(png, atlasW, atlasH);
+	const atlas = scanlines(png!, atlasW, atlasH);
 	const atlasStride = atlasW * 4 + 1;
 
 	const cursor = { col: 32, row: 16, width: caretWidth };
@@ -90,13 +90,13 @@ function checkBurst(cw: number, ch: number, ms: number, caretWidth: number, make
 			}
 		}
 		assert.deepEqual(picture, expected, `Picture ${frame}`);
-		const slice = atlasFrames![frame];
 		const fromAtlas = Buffer.alloc(picture.length);
-		if (slice) {
-			for (let y = 0; y < slice.rows * ch; y++) {
-				const source = (slice.y + y) * atlasStride + 1;
-				const target = ((slice.row + up) * ch + y) * stride + 1 + (slice.col + left) * cw * 4;
-				atlas.copy(fromAtlas, target, source, source + slice.cols * cw * 4);
+		const part = atlasFrames![frame];
+		if (part) {
+			for (let y = 0; y < part.rows * ch; y++) {
+				const source = (part.y + y) * atlasStride + 1 + part.x * 4;
+				const target = ((part.row + up) * ch + y) * stride + 1 + (part.col + left) * cw * 4;
+				atlas.copy(fromAtlas, target, source, source + part.cols * cw * 4);
 			}
 		}
 		assert.deepEqual(fromAtlas, picture, `Atlas slice ${frame}`);
@@ -124,7 +124,16 @@ test("a tall composer retains pixels more than four rows below the caret", () =>
 	assert(rows - up - 1 > 4);
 });
 
-test("burst sheets and stacked atlases enforce the PNG pixel limit", () => {
+test("burst sheets and packed atlases enforce the PNG pixel limit", () => {
 	assert.throws(() => burstSheet(2048, 2049, 33, 1), /pixel limit/);
-	assert.throws(() => withRandom(() => seeded(27), () => burstAtlas(64, 128, 33, 1, 6)), /atlas exceeds the PNG pixel limit/);
+	assert.throws(() => burstAtlas(2048, 2049, 33, 1, [], 0), /pixel limit/);
+});
+
+test("a spawn can be completely masked on a small cell without losing the moving pictures", () => {
+	const seed: Particle[] = [];
+	withRandom(() => () => 0, () => burst(seed, 0, 0));
+	const start = burstAtlas(8, 11, 50, 1, [seed], 0, 1);
+	assert.equal(start.png, undefined);
+	assert.deepEqual(start.variants, [[undefined]]);
+	assert(burstAtlas(8, 11, 50, 1, [seed], 1).png);
 });

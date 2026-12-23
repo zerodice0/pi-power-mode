@@ -1,17 +1,17 @@
 import { randomInt } from "node:crypto";
-import { burstAtlas, burstSheet, type BurstSheet } from "./burst-sheet.ts";
+import { burstAtlas, burstSheet, type BurstPart, type BurstSheet } from "./burst-sheet.ts";
 import type { CharacterClips, CharacterFit } from "./character-clip.ts";
 import type { CharacterController } from "./character-controller.ts";
 import type { DotCursor } from "./dots.ts";
 import { encodePng, KITTY_Z } from "./kitty.ts";
 import { type Playback, place, placeAt, play, removeImage, removePlacement, storeAnimation, storeImage } from "./kitty-play.ts";
 import type { Pose, StateName, StateSpan } from "./motion.ts";
-import { advance, type Particle } from "./particles.ts";
+import { advance, burst, type Particle } from "./particles.ts";
 
 const TRUST_DELAY = 300;
 const BURST_LIMIT = 24;
 const ANIMATED_PATTERNS = 48;
-const ATLAS_PATTERNS = 6;
+const BODY_PATTERNS = 2;
 const CROP_PATTERNS = 24;
 const ROOT_SLOT = 1;
 const NO_TIMER = Number.POSITIVE_INFINITY;
@@ -32,10 +32,15 @@ type Options = {
 
 type BurstPosition = { placement: number; col: number; row: number; start: number | undefined; removal: string };
 type AnimatedBurst = BurstPosition & Omit<BurstSheet, "pngs"> & { id: number; play: string; prefix: string; expires: number };
-type PackedPicture = { col: number; row: number; cols: number; rows: number; y: number; source: string };
-type PackedBurst = { id: number; pictures: (PackedPicture | undefined)[]; particles: readonly Particle[] };
-type PackedPool = { pages: (PackedBurst[] | undefined)[]; last: number };
-type CropBurst = BurstPosition & { asset: PackedBurst; prefix: string; frame: number; visible: boolean };
+type CropPool = {
+	startId: number; starts: (BurstPart | undefined)[]; seeds: Particle[][];
+	bodies: (BodyPage | undefined)[]; pending: number; last: number;
+};
+type BodyPage = { id: number; frames: (BurstPart | undefined)[][] };
+type CropPlacement = { slot: number; id: number; col: number; row: number; cols: number; rows: number; x: number; y: number };
+type CropBurst = Omit<BurstPosition, "placement" | "removal"> & {
+	pool: CropPool; pattern: number; caretWidth: number; frame: number; slots: CropPlacement[]; shown: number; placedId: number;
+};
 type Burst = AnimatedBurst | CropBurst;
 type CharacterAsset = {
 	id: number; fit: CharacterFit; state: StateName; removal: string; start: string; startedFor?: number;
@@ -66,6 +71,8 @@ export class StoredEffects {
 	private uploads = "";
 	private deletes = "";
 	private uploadedThrough = 0;
+	// A tick can send newer IDs before takeFrame flushes pending paint uploads.
+	private readonly uploadedOutOfOrder = new Set<number>();
 	private nextId = randomInt(0x1000000, 0x7f000000);
 	// Reserve a placement that never exists: the host preserves the marker without a terminal side effect.
 	private readonly sceneTag = removePlacement(this.nextId++, ROOT_SLOT);
@@ -84,10 +91,9 @@ export class StoredEffects {
 	private paintedBottom = 0;
 
 	private readonly animatedPools = new Map<number, (AnimatedBurst | undefined)[]>();
-	private readonly packedPools = new Map<number, PackedPool>();
 	private poolWidth = 0;
 	private animatedPool: (AnimatedBurst | undefined)[] | undefined;
-	private packedPool: PackedPool | undefined;
+	private cropPool: CropPool | undefined;
 	private nextExpiry = NO_TIMER;
 	private readonly bursts: Burst[] = [];
 	private readonly awaiting: Burst[] = [];
@@ -157,6 +163,7 @@ export class StoredEffects {
 		commands += this.uploads;
 		this.uploads = "";
 		this.uploadedThrough = this.nextId - 1;
+		this.uploadedOutOfOrder.clear();
 		if (!this.rootPlaced) {
 			this.rootPlaced = true;
 			// Bootstrap at a harmless position. The root in this frame's new row moves every child with it.
@@ -174,7 +181,7 @@ export class StoredEffects {
 			const now = this.options.now();
 			for (const burst of this.bursts) {
 				if (burst.start === undefined) continue;
-				if ("asset" in burst) commands += this.cropPicture(burst);
+				if ("pool" in burst) commands += this.cropPicture(burst);
 				else if (burst.expires > now) commands += this.animatedPicture(burst);
 			}
 		}
@@ -182,7 +189,7 @@ export class StoredEffects {
 			const now = this.options.now();
 			for (const burst of this.awaiting) {
 				burst.start = now;
-				if ("asset" in burst) {
+				if ("pool" in burst) {
 					this.liveCount++;
 					commands += this.cropPicture(burst);
 				} else {
@@ -215,11 +222,11 @@ export class StoredEffects {
 		const interval = this.options.interval;
 		for (const burst of this.bursts) {
 			clip.length = 0;
-			for (const p of ("asset" in burst ? burst.asset.particles : burst.particles)) {
+			for (const p of ("pool" in burst ? burst.pool.seeds[burst.pattern]! : burst.particles)) {
 				clip.push({ ...p, x: p.x + burst.col, y: p.y + burst.row });
 			}
 			const timed = burst.start === undefined ? 0 : Math.floor((now - burst.start) / interval);
-			const frame = "asset" in burst && !this.away ? burst.frame : timed;
+			const frame = "pool" in burst && !this.away ? burst.frame : timed;
 			advance(clip, frame * interval);
 			for (const p of clip) particles.push(p);
 		}
@@ -328,6 +335,7 @@ export class StoredEffects {
 	private resetStore(): string {
 		const cleanup = this.clearCharacter(true) + this.clearBursts(true) + (this.anchor ? removeImage(this.anchor) : "");
 		this.uploads = this.rootRow = this.rootPlacement = "";
+		this.uploadedOutOfOrder.clear();
 		this.rootPlaced = false;
 		this.anchor = 0;
 		this.arm(NO_TIMER, 0);
@@ -336,10 +344,15 @@ export class StoredEffects {
 
 	private evict(burst: Burst): void {
 		if (burst.start === undefined) this.awaiting.shift();
-		else this.deletes += burst.removal;
-		if ("asset" in burst) {
-			if (burst.start !== undefined) this.liveCount--;
-		} else burst.expires = 0;
+		if ("pool" in burst) {
+			if (burst.start !== undefined) {
+				this.deletes += this.trimParts(burst);
+				this.liveCount--;
+			}
+		} else {
+			if (burst.start !== undefined) this.deletes += burst.removal;
+			burst.expires = 0;
+		}
 	}
 
 	private expireAnimated(now: number): void {
@@ -388,29 +401,38 @@ export class StoredEffects {
 	}
 
 	private cropBurst(caretWidth: number): CropBurst {
-		let pool = caretWidth === this.poolWidth ? this.packedPool : this.packedPools.get(caretWidth);
-		if (!pool) this.packedPools.set(caretWidth, pool = { pages: Array(CROP_PATTERNS / ATLAS_PATTERNS), last: -1 });
-		this.packedPool = pool;
-		this.poolWidth = caretWidth;
-		let pattern = (Math.random() * (CROP_PATTERNS - (pool.last < 0 ? 0 : 1))) | 0;
-		if (pool.last >= 0 && pattern >= pool.last) pattern++;
-		pool.last = pattern;
-		const page = Math.floor(pattern / ATLAS_PATTERNS);
-		let assets = pool.pages[page];
-		if (!assets) {
-			const id = this.nextId++;
-			const { png, variants, particles } = burstAtlas(this.cellW, this.cellH, this.options.interval, caretWidth, ATLAS_PATTERNS);
-			this.uploads += storeImage(png, id);
-			assets = pool.pages[page] = variants.map((pictures, i) => ({ id, particles: particles[i]!, pictures: pictures.map(picture => picture && {
-				...picture,
-				source: `,c=${picture.cols},r=${picture.rows},z=${KITTY_Z},x=0,y=${picture.y},w=${picture.cols * this.cellW},h=${picture.rows * this.cellH}`,
-			}) }));
+		let pool = this.cropPool;
+		let pattern = (Math.random() * (CROP_PATTERNS - (pool && pool.last >= 0 ? 1 : 0))) | 0;
+		if (!pool) {
+			const seeds = Array.from({ length: CROP_PATTERNS }, () => {
+				const particles: Particle[] = [];
+				burst(particles, 0, 0);
+				return particles;
+			});
+			// Rasterize the common one-cell mask; wider carets clip whole source cells at placement.
+			const { png, variants } = burstAtlas(this.cellW, this.cellH, this.options.interval, 1, seeds, 0, 1);
+			const startId = png ? this.nextId++ : 0;
+			if (png) this.uploads += storeImage(png, startId);
+			pool = { startId, starts: variants.map(frames => frames[0]), seeds,
+				bodies: Array(CROP_PATTERNS / BODY_PATTERNS), pending: -1, last: -1 };
+			this.cropPool = pool;
 		}
-		const asset = assets[pattern % ATLAS_PATTERNS]!;
-		const placement = this.nextPlacement++;
-		return { asset, placement, removal: removePlacement(asset.id, placement),
-			prefix: `\x1b_Gq=2,a=p,i=${asset.id},p=${placement},C=1,P=${this.anchor},Q=${ROOT_SLOT}`,
-			col: 0, row: 0, start: undefined, frame: 0, visible: false };
+		if (pool.last >= 0 && pattern >= pool.last) pattern++;
+		const page = Math.floor(pattern / BODY_PATTERNS);
+		// Draw cold strokes from one page until its first tick; warmed pages remain eligible.
+		if (!pool.bodies[page]) {
+			if (pool.pending < 0) pool.pending = page;
+			else if (pool.pending !== page) {
+				pattern = pool.pending * BODY_PATTERNS + pattern % BODY_PATTERNS;
+				if (pattern === pool.last) pattern = pool.pending * BODY_PATTERNS + (pattern + 1) % BODY_PATTERNS;
+			}
+		}
+		pool.last = pattern;
+		return { pool, pattern, caretWidth, slots: [], col: 0, row: 0, start: undefined, frame: 0, shown: 0, placedId: 0 };
+	}
+
+	private imageUploaded(id: number): boolean {
+		return id > 0 && (id <= this.uploadedThrough || this.uploadedOutOfOrder.has(id));
 	}
 
 	private animatedPicture(burst: AnimatedBurst): string {
@@ -428,26 +450,59 @@ export class StoredEffects {
 	}
 
 	private cropPicture(burst: CropBurst): string {
-		const picture = burst.asset.pictures[burst.frame];
-		if (picture) {
-			const left = burst.col + picture.col, top = burst.row + picture.row;
-			const right = left + picture.cols, bottom = top + picture.rows;
-			if (left >= 0 && top >= 0 && right <= this.width && bottom <= this.bottom + 1) {
-				burst.visible = true;
-				return `${burst.prefix}${picture.source},H=${left},V=${top - this.rootLocal}${APC_END}`;
-			}
-			const col = Math.max(0, left), row = Math.max(0, top);
-			const cols = Math.min(this.width, right) - col, rows = Math.min(this.bottom + 1, bottom) - row;
-			if (cols > 0 && rows > 0) {
-				burst.visible = true;
-				const { cellW, cellH } = this;
-				const source = `,c=${cols},r=${rows},z=${KITTY_Z},x=${(col - left) * cellW},y=${picture.y + (row - top) * cellH},w=${cols * cellW},h=${rows * cellH}`;
-				return `${burst.prefix}${source},H=${col},V=${row - this.rootLocal}${APC_END}`;
-			}
+		const { pool, pattern, frame } = burst;
+		const body = frame ? pool.bodies[Math.floor(pattern / BODY_PATTERNS)] : undefined;
+		const id = frame ? body?.id ?? 0 : pool.startId;
+		const part = frame ? body?.frames[pattern % BODY_PATTERNS]?.[frame - 1] : pool.starts[pattern];
+		if (!part || !this.imageUploaded(id)) return this.trimParts(burst);
+		let commands = burst.placedId === id ? "" : this.trimParts(burst);
+		burst.placedId = id;
+		const previouslyShown = burst.shown;
+		burst.shown = 0;
+		const left = burst.col + part.col, top = burst.row + part.row;
+		const col = Math.max(0, left), row = Math.max(0, top);
+		const right = Math.min(this.width, left + part.cols), bottom = Math.min(this.bottom + 1, top + part.rows);
+		if (part.caret < burst.caretWidth && row <= burst.row && burst.row < bottom) {
+			const holeLeft = Math.max(col, burst.col + 1), holeRight = Math.min(right, burst.col + burst.caretWidth);
+			if (holeLeft < holeRight) {
+				commands += this.placePart(burst, part, col, row, right, burst.row);
+				commands += this.placePart(burst, part, col, burst.row, holeLeft, burst.row + 1);
+				commands += this.placePart(burst, part, holeRight, burst.row, right, burst.row + 1);
+				commands += this.placePart(burst, part, col, burst.row + 1, right, bottom);
+			} else commands += this.placePart(burst, part, col, row, right, bottom);
+		} else commands += this.placePart(burst, part, col, row, right, bottom);
+		for (let i = burst.shown; i < previouslyShown; i++) {
+			const old = burst.slots[i]!;
+			commands += removePlacement(id, old.slot);
+			old.id = 0;
 		}
-		if (!burst.visible) return "";
-		burst.visible = false;
-		return burst.removal;
+		return commands;
+	}
+
+	private placePart(burst: CropBurst, part: BurstPart, col: number, top: number, right: number, bottom: number): string {
+		const cols = right - col, rows = bottom - top;
+		if (cols <= 0 || rows <= 0) return "";
+		const { cellW, cellH } = this;
+		const x = part.x + (col - burst.col - part.col) * cellW;
+		const y = part.y + (top - burst.row - part.row) * cellH;
+		const row = top - this.rootLocal, id = burst.placedId, index = burst.shown++;
+		let old = burst.slots[index];
+		if (!old) burst.slots[index] = old = { slot: this.nextPlacement++, id: 0, col, row, cols, rows, x, y };
+		if (old.id === id && old.col === col && old.row === row && old.cols === cols && old.rows === rows && old.x === x && old.y === y) return "";
+		old.id = id; old.col = col; old.row = row; old.cols = cols; old.rows = rows; old.x = x; old.y = y;
+		return `\x1b_Gq=2,a=p,i=${id},p=${old.slot},C=1,P=${this.anchor},Q=${ROOT_SLOT},c=${cols},r=${rows},z=${KITTY_Z}` +
+			`,x=${x},y=${y},w=${cols * cellW},h=${rows * cellH},H=${col},V=${row}${APC_END}`;
+	}
+
+	private trimParts(burst: CropBurst): string {
+		let commands = "";
+		for (let i = 0; i < burst.shown; i++) {
+			const old = burst.slots[i]!;
+			commands += removePlacement(burst.placedId, old.slot);
+			old.id = 0;
+		}
+		burst.shown = 0;
+		return commands;
 	}
 
 	private characterAsset(fit: CharacterFit, state: StateName): CharacterAsset {
@@ -491,7 +546,7 @@ export class StoredEffects {
 		const { state, frame, nextChangeAt } = this.options.controller.peek(true);
 		this.characterDue = nextChangeAt ?? NO_TIMER;
 		const known = this.poses.get(fit)?.[state];
-		if (direct && (!known || known.id > this.uploadedThrough)) {
+		if (direct && (!known || !this.imageUploaded(known.id))) {
 			if (this.pendingPose !== state) this.options.repaint();
 			this.pendingPose = state;
 			return "";
@@ -551,8 +606,25 @@ export class StoredEffects {
 				if (burst.start !== undefined) {
 					const skipped = afterDrain ? Math.floor((now - Math.max(this.burstDue, burst.start)) / interval) : 0;
 					burst.frame += 1 + skipped;
-					if (burst.frame >= burst.asset.pictures.length - 1) {
-						commands += burst.removal;
+					const { pool, pattern } = burst;
+					const page = Math.floor(pattern / BODY_PATTERNS);
+					let body = pool.bodies[page];
+					if (!body) {
+						const first = page * BODY_PATTERNS;
+						const { png, variants } = burstAtlas(this.cellW, this.cellH, interval, 1,
+							pool.seeds.slice(first, first + BODY_PATTERNS), 1);
+						const id = png ? this.nextId++ : 0;
+						if (png) {
+							commands += storeImage(png, id);
+							// Do not mark older pending paint uploads as sent when a tick goes first.
+							if (this.uploads) this.uploadedOutOfOrder.add(id);
+							else this.uploadedThrough = id;
+						}
+						body = pool.bodies[page] = { id, frames: variants };
+						if (pool.pending === page) pool.pending = -1;
+					}
+					if (burst.frame > body.frames[pattern % BODY_PATTERNS]!.length) {
+						commands += this.trimParts(burst);
 						this.liveCount--;
 						continue;
 					}
@@ -607,15 +679,16 @@ export class StoredEffects {
 			}
 		}
 		if (images) {
-			for (const pool of this.packedPools.values()) {
-				for (const assets of pool.pages) if (assets) commands += removeImage(assets[0]!.id);
+			const pool = this.cropPool;
+			if (pool) {
+				if (pool.startId) commands += removeImage(pool.startId);
+				for (const body of pool.bodies) if (body?.id) commands += removeImage(body.id);
 			}
 			this.animatedPools.clear();
-			this.packedPools.clear();
-			this.animatedPool = this.packedPool = undefined;
+			this.animatedPool = this.cropPool = undefined;
 			this.poolWidth = 0;
 		} else {
-			for (const burst of this.bursts) if ("asset" in burst) commands += burst.removal;
+			for (const burst of this.bursts) if ("pool" in burst) commands += this.trimParts(burst);
 		}
 		this.bursts.length = this.awaiting.length = 0;
 		this.liveCount = 0;

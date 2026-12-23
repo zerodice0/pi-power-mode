@@ -24,6 +24,7 @@ class Terminal {
 	readonly pictures = new Map<number, Picture>();
 	readonly placements = new Map<string, Placement>();
 	readonly childrenShown = new Set<number>();
+	readonly childrenShownInFrame = new Set<number>();
 	private receiving: Picture | undefined;
 	private readonly removedPictures = new Set<number>();
 	private rows: readonly string[] = [];
@@ -40,7 +41,7 @@ class Terminal {
 		this.rows = [];
 	}
 
-	apply(text: string, row = 0): void {
+	apply(text: string, row = 0, fromFrame = false): void {
 		let col = 0, savedRow = row, savedCol = 0;
 		for (const match of text.matchAll(/\x1b([78])|\x1b\[(\d+)([GAB])|\x1b_G([^;]*);([^\x1b]*)\x1b\\|\x1b\[(\d+);(\d+)H/g)) {
 			if (match[1] === "7") { savedRow = row; savedCol = col; continue; }
@@ -103,7 +104,10 @@ class Terminal {
 						}
 					}
 					this.placements.set(key, placement);
-					if (parent && slot !== CHARACTER_SLOT) this.childrenShown.add(slot);
+					if (parent && slot !== CHARACTER_SLOT) {
+						this.childrenShown.add(slot);
+						if (fromFrame) this.childrenShownInFrame.add(slot);
+					}
 					break;
 				}
 				case undefined:
@@ -186,7 +190,7 @@ function rig(mode: "animate" | "crop", interval = INTERVAL) {
 		if (clear) device.clear();
 		const normalized = rows.map(row => row ? row + "\x1b[0m" : row);
 		const commands = effects.takeFrame(screen, normalized);
-		device.apply(commands);
+		device.apply(commands, 0, true);
 		device.frame(normalized);
 		return commands;
 	}
@@ -285,7 +289,7 @@ test("crop bounds overlapping slots and skips a backed-up tick", t => {
 	const h = rig("crop");
 	h.advance(300);
 	for (let i = 0; i < 30; i++) h.paint({ cursor: { col: 15 + i, row: 8, width: 1 + i % 2 }, bottom: 12, edited: true, showCharacter: false });
-	assert.equal(h.terminal.pictures.size, 9);
+	assert.equal(h.terminal.pictures.size, 2, "both caret widths share the spawn sheet");
 	assert.equal(h.terminal.visible().length, 24);
 	assert.equal(new Set(h.terminal.visible().map(p => p.slot)).size, 24);
 	assert.equal(new Set(h.terminal.visible().map(p => p.parent)).size, 1);
@@ -298,7 +302,10 @@ test("crop bounds overlapping slots and skips a backed-up tick", t => {
 	h.defer(false);
 	assert.equal(h.writes.length, 1);
 	assert.match(h.writes[0]!, /^\x1b\[\?2026h.*\x1b\[\?2026l$/);
-	assert.equal(h.terminal.visible().length, 24);
+	assert.equal(h.terminal.pictures.size, 3, "both widths advance into the same cold body page");
+	const parts = h.terminal.visible();
+	assert(parts.length >= 24);
+	assert.equal(new Set(parts.map(p => p.slot)).size, parts.length);
 	assert(h.terminal.visible().every(p => p.row < 8));
 	h.advance(INTERVAL - 21);
 	assert.equal(h.writes.length, 1);
@@ -584,7 +591,7 @@ for (const mode of ["animate", "crop"] as const) {
 			}));
 			assert.deepEqual(state(moving, history.length), state(fixed, 0), `scene at ${now} ms`);
 		}
-		assert.equal(moving.terminal.childrenShown.size, 6);
+		assert.equal(moving.terminal.childrenShownInFrame.size, 6);
 		assert.deepEqual(moving.terminal.visible().map(p => p.slot), [CHARACTER_SLOT]);
 	});
 
@@ -654,7 +661,7 @@ for (const mode of ["animate", "crop"] as const) {
 					cursor: { col: 10 + i, row: 12, width: 1 } });
 			}
 			h.advance(750);
-			if (mode === "crop") assert.equal(h.terminal.childrenShown.size, count);
+			if (mode === "crop") assert.equal(h.terminal.childrenShownInFrame.size, count);
 			else {
 				const starts = [...h.terminal.pictures.values()].reduce((sum, picture) => sum + picture.starts, 0);
 				assert.equal(starts, count);
@@ -697,7 +704,9 @@ for (const mode of ["animate", "crop"] as const) {
 				born.set(added[0]!.slot, tick);
 			}
 			const actual = h.terminal.visible().reduce((sum, { slot }) => {
-				const age = tick - born.get(slot)!;
+				const start = born.get(slot);
+				if (start === undefined) return sum; // Count a burst once even when its picture has two parts.
+				const age = tick - start;
 				return sum + life.filter(ttl => age < ttl).length;
 			}, 0);
 			assert(actual >= reference.length, `tick ${tick}: ${actual} stored particles < ${reference.length} repaint particles`);
@@ -780,6 +789,37 @@ test("crop follows every reference step even when the newest key lands just befo
 		stepParticles(rightParticles, INTERVAL);
 		verify(strokes);
 	}
+});
+
+test("crop fits the first key into the spawn sheet and retires those slots on the next tick", t => {
+	seedParticles(t);
+	const h = rig("crop");
+	h.advance(300);
+	h.paint({ edited: true, showCharacter: false, cell: { widthPx: 8, heightPx: 18 } });
+	const [spawn] = h.terminal.visible();
+	assert(spawn);
+	const transferred = [...h.terminal.pictures.values()].reduce((sum, picture) => sum + 4 * picture.width * picture.height, 0);
+	assert(transferred <= 35_000, `key frame would transfer ${transferred} raw bytes`);
+	h.advance(INTERVAL);
+	assert(!h.terminal.visible().some(p => p.id === spawn.id));
+	assert(h.terminal.visible().some(p => p.slot === spawn.slot), "a spawn slot is reused, not left behind");
+	h.advance(750);
+	assert.deepEqual(h.terminal.visible(), []);
+});
+
+test("a crop tick uploading body pictures cannot claim a dropped character upload", t => {
+	seedParticles(t);
+	const h = rig("crop");
+	h.advance(300);
+	h.paint({ edited: true });
+	const [before] = h.terminal.visible().filter(p => p.slot === CHARACTER_SLOT);
+	h.controller.jump();
+	const pending = h.paint({ text: "jumping", dropped: true });
+	h.advance(300);
+	assert(h.writes.some(text => text.includes("a=t,")), "the cold body was uploaded while the host frame was held");
+	assert.equal(h.terminal.visible().find(p => p.slot === CHARACTER_SLOT)?.id, before!.id);
+	h.present(pending);
+	assert.notEqual(h.terminal.visible().find(p => p.slot === CHARACTER_SLOT)?.id, before!.id);
 });
 
 test("a held clearing frame uploads fresh pictures after the global deletion", t => {

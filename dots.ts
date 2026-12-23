@@ -40,6 +40,7 @@ let runs = 0;
 const image = { col: 0, cols: 0, rows: 0, firstY: 0, lastY: 0 };
 // Newest dot and highest alpha packed per pixel, allocated only for overlapping runs.
 let overlap = new Uint32Array(128);
+let raster = new Uint8Array(0);
 
 function addRun(row: number, start: number, end: number, dot: number): void {
 	if (start >= end) return;
@@ -95,9 +96,8 @@ function paintPair(first: number, second: number, start: number, firstEnd: numbe
 	if (to < end) pixels(end - to, right.r, right.g, right.b, right.a);
 }
 
-/** Paints the overlapping runs from `first` up to `stop`: the newest dot's color with the highest alpha. */
-function paintOverlap(first: number, stop: number, start: number, end: number): void {
-	const width = end - start;
+/** Pack the newest color and highest alpha for each pixel. */
+function blendRuns(first: number, stop: number, start: number, width: number): void {
 	if (overlap.length < width) overlap = new Uint32Array(width);
 	else overlap.fill(0, 0, width);
 	for (let run = first; run !== stop; run = runNext[run]!) {
@@ -109,6 +109,11 @@ function paintOverlap(first: number, stop: number, start: number, end: number): 
 			overlap[x] = (Math.max(dot, old >>> 8) << 8) | Math.max(alpha, old & 255);
 		}
 	}
+}
+
+function paintOverlap(first: number, stop: number, start: number, end: number): void {
+	const width = end - start;
+	blendRuns(first, stop, start, width);
 	for (let x = 0; x < width; ) {
 		const p = overlap[x]!;
 		let to = x + 1;
@@ -278,6 +283,10 @@ export function dotFrameBounds(
 	particles: readonly DotParticle[], cw: number, ch: number, cursor: DotCursor,
 ): { left: number; right: number; top: number; bottom: number; spans: number } | undefined {
 	if (!prepareDotRows(particles, cw, ch, Infinity, Infinity, cursor, true) || !runs) return undefined;
+	return preparedBounds(cw, ch);
+}
+
+function preparedBounds(cw: number, ch: number) {
 	let minX = Infinity, maxX = 0, minY = Infinity, maxY = 0;
 	for (let y = 0; y < image.lastY - image.firstY; y++) {
 		const first = heads[y]!;
@@ -307,4 +316,41 @@ export function writeDotFrame(
 	const lastY = Math.min(image.lastY, canvasY + height);
 	writeRows(width, firstY - image.firstY, lastY - image.firstY, firstY - canvasY,
 		canvasY + height - lastY, (image.col - col) * cw);
+}
+
+/** Draw a cell-aligned atlas crop. The RGBA view is reused. */
+export function rasterDotFrame(particles: readonly DotParticle[], cw: number, ch: number, cursor: DotCursor) {
+	if (!prepareDotRows(particles, cw, ch, Infinity, Infinity, cursor, true) || !runs) return undefined;
+	const { left: col, right, top: row, bottom } = preparedBounds(cw, ch);
+	const cols = right - col, rows = bottom - row;
+	const width = cols * cw, bytes = width * rows * ch * 4;
+	if (raster.length < bytes) raster = new Uint8Array(bytes);
+	else raster.fill(0, 0, bytes);
+	const left = (col - image.col) * cw;
+	const firstY = Math.max(image.firstY, row * ch);
+	const lastY = Math.min(image.lastY, bottom * ch);
+	const extraLeft = (1 - image.col) * cw;
+	let caret = Infinity;
+	for (let y = firstY; y < lastY; y++) {
+		const first = heads[y - image.firstY]!;
+		if (first < 0) continue;
+		if (caret > 1 && y >= 0 && y < ch) {
+			for (let run = first; run >= 0; run = runNext[run]!) {
+				const x = Math.max(extraLeft, runStart[run]!);
+				if (x >= runEnd[run]!) continue;
+				caret = Math.min(caret, image.col + Math.floor(x / cw));
+				break;
+			}
+		}
+		blendRuns(first, -1, left, width);
+		const line = (y - row * ch) * width * 4;
+		for (let x = runStart[first]! - left; x < width; x++) {
+			const ink = overlap[x]!;
+			if (!ink) continue;
+			const { r, g, b } = dots[ink >>> 8]!;
+			const at = line + x * 4;
+			raster[at] = r; raster[at + 1] = g; raster[at + 2] = b; raster[at + 3] = ink & 255;
+		}
+	}
+	return { col, row, cols, rows, caret, rgba: raster.subarray(0, bytes) };
 }

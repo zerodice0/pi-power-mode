@@ -38,7 +38,7 @@ Use `OMP_POWERMODE_RENDER=char` if the terminal doesn't display those images. tm
 With kitty graphics, how omp plays the pictures depends on the terminal:
 
 - `animate` (kitty, Ghostty 1.4 or newer): the terminal stores the pictures and plays them itself.
-- `crop` (herdr 0.9.5 or newer): the pictures are stored once, and each particle frame only sends small position updates.
+- `crop` (herdr 0.9.5 or newer): the pictures are stored once in small pages, and each particle frame only sends small position updates. New pages are sent between keys, not with the typed character.
 - `repaint` (every other terminal): omp redraws and sends a new picture for each particle frame. The other two
   modes also use this briefly after a start, a resize or a full-screen picker.
 
