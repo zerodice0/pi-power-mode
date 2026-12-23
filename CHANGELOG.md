@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.2] - 2026-12-23
 
 - omp: typing no longer stops omp 19.7.0 with an error when kitty graphics are in use. omp versions without the needed terminal driver call now redraw the particles for each frame, as in 0.3.1.
 
