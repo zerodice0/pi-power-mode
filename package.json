@@ -1,6 +1,6 @@
 {
   "name": "pi-power-mode",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Power Mode for pi and omp: typing particles, dancing pixel characters and optional border shake.",
   "type": "module",
   "license": "MIT",

@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.1] - 2026-12-23
 
 - omp in herdr: typed characters are held up less by particle pictures after a start, a workspace switch or a resize. omp now sends about 14 KB of pixels with the first key instead of about 3 MB, and the rest follows between keys in smaller pages. Particles, their paths and their timing are unchanged.
 
