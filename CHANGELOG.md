@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.3] - 2026-12-23
 
 - omp in kitty, Ghostty and herdr: Power Mode draws its pictures in short idle slices after a start instead of during your first keys, and keeps them when the terminal is resized or redrawn. The first keystroke and the particle updates after it now need less work from Power Mode.
 
